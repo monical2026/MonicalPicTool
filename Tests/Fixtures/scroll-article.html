@@ -1,0 +1,12 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>MonicalPicTool · 滚动验收页</title>
+<style>
+*{box-sizing:border-box}body{font:17px -apple-system,"PingFang SC",sans-serif;color:#233026;background:#f5f5ee;margin:0;display:grid;grid-template-columns:minmax(160px,24%) 1fr;height:100vh}aside{padding:20px;border-right:1px solid #adb5a8}main{overflow:auto;background:white}header{position:sticky;top:0;background:#eff3ec;border-bottom:1px solid #c2c8ba;padding:15px;font-weight:bold}article{padding:0 20px}p{line-height:1.65;margin:10px 0}b{color:#627a59;font:13px Menlo,monospace;margin-right:12px}.swatch{display:block;color:#111;padding:10px;margin:10px 0}
+</style>
+<aside><h3>固定目录</h3><p>只框右侧正文。对照成图的首尾行号，并检查接缝是否跳行、重行。</p><span class="swatch" style="background:#F5EFDF">#F5EFDF</span><span class="swatch" style="background:#C2F57B">#C2F57B</span></aside>
+<main><header>滚动正文 · 固定标题</header><article></article></main>
+<script>
+const sentences=["移动鼠标可以取走当前像素的颜色。","A small image can hold a useful idea.","只对框选范围做识别，复制文字后再返回图片。","The next step is to read the full page.","暂停滚动，核对刚刚经过的位置，再向下继续。"];
+for(let i=1;i<=180;i++){
+  const row=document.createElement("p"),num=document.createElement("b");num.textContent=String(i).padStart(3,"0");row.append(num,sentences[(i*7+Math.floor(i/3))%sentences.length]);document.querySelector("article").append(row);
+}
+</script></html>
