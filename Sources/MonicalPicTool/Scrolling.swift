@@ -124,7 +124,7 @@ final class Stitcher {
       at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
   }
   deinit { try? FileManager.default.removeItem(at: dir) }
-  func append(_ image: CGImage) throws -> String {
+  func append(_ image: CGImage) throws -> ScrollStatus {
     guard image.height >= 32, image.width >= 16 else { throw ToolError("滚动选区太小。") }
     let current = try Signature(image, height: min(320, image.height))
     let native = try Signature(image, height: image.height)
@@ -148,10 +148,10 @@ final class Stitcher {
       updateOverview(image, at: 0, replacing: 0..<height)
       self.coarse = current
       self.fine = native
-      return "可向上或向下滚动"
+      return .capturing
     }
     guard image.width == width, native.height == fine.height else { throw ToolError("滚动区域尺寸已变化。") }
-    if native.difference(from: fine, shift: 0) < 0.35 { return "等待滚动" }
+    if native.difference(from: fine, shift: 0) < 0.35 { return .capturing }
     let limit = current.height * 2 / 3
     // Repeated lines of text often rank ahead of the true match after downsampling.
     // Refine several distinct peaks at native row resolution before deciding uniqueness.
@@ -173,10 +173,10 @@ final class Stitcher {
       if peaks.count == 10 { break }
     }
     guard let exact = matches.min(by: { $0.error < $1.error }), exact.error < 12 else {
-      return "接缝不清，请回滚衔接"
+      return .realign
     }
     let runner = matches.filter { abs($0.shift - exact.shift) > 3 }.map(\.error).min() ?? .infinity
-    guard runner > exact.error * 1.22 + 0.08 else { return "位置不确定，请回滚到上一段再慢滚" }
+    guard runner > exact.error * 1.22 + 0.08 else { return .realign }
     let next = position + exact.shift
     let previousTop = top
     let bottom = top + height
@@ -204,8 +204,7 @@ final class Stitcher {
     position = next
     self.coarse = current
     self.fine = native
-    if above > 0 { return "已向上接续" }
-    return below > 0 ? "已向下接续" : "已去除重复段"
+    return .capturing
   }
   private func readStrip(_ url: URL) throws -> CGImage {
     guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
@@ -261,6 +260,35 @@ struct ScrolledImage {
   }
 }
 
+enum ScrollStatus {
+  case capturing, realign, interrupted(String), finishing, retry
+
+  var label: String {
+    switch self {
+    case .capturing: return "滚动中"
+    case .realign: return "请回滚衔接"
+    case .interrupted: return "采集中断"
+    case .finishing: return "合成中"
+    case .retry: return "点编辑重试"
+    }
+  }
+  var hint: String {
+    switch self {
+    case .capturing: return "可向上或向下滚动"
+    case .realign: return "请回滚到上一段，再慢慢滚动。"
+    case .interrupted(let message): return message
+    case .finishing: return "正在合成长图…"
+    case .retry: return "已保留条带，点编辑重试"
+    }
+  }
+  var needsAttention: Bool {
+    switch self {
+    case .realign, .interrupted, .retry: return true
+    default: return false
+    }
+  }
+}
+
 final class ScrollRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
   private let worker = DispatchQueue(label: "monical.scroll.frames")
   private let ci = CIContext(options: [.cacheIntermediates: false])
@@ -270,13 +298,13 @@ final class ScrollRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
   @MainActor private var startup: Task<Void, Error>?
   @MainActor private var ended = false
   private var accepting = true
-  let report: @Sendable (String, ScrollPreview?) -> Void
-  init(first: CGImage, report: @escaping @Sendable (String, ScrollPreview?) -> Void) throws {
+  let report: @Sendable (ScrollStatus, Int, Int, ScrollPreview?) -> Void
+  init(first: CGImage, report: @escaping @Sendable (ScrollStatus, Int, Int, ScrollPreview?) -> Void) throws {
     self.report = report
     stitcher = try Stitcher()
     super.init()
     _ = try stitcher.append(first)
-    report("已截 \(first.width) × \(first.height) px", stitcher.preview)
+    report(.capturing, first.width, first.height, stitcher.preview)
   }
   @MainActor func start(filter: SCContentFilter, rect: CGRect, width: Int, height: Int) async throws
   {
@@ -314,17 +342,17 @@ final class ScrollRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
       guard let image = ci.createCGImage(frame, from: frame.extent) else { return }
       do {
         let state = try stitcher.append(image)
-        report("已截 \(stitcher.width) × \(stitcher.height) px · " + state, stitcher.preview)
+        report(state, stitcher.width, stitcher.height, stitcher.preview)
       } catch {
         accepting = false
-        report(error.localizedDescription, nil)
+        report(.interrupted(error.localizedDescription), stitcher.width, stitcher.height, nil)
       }
     }
   }
   func stream(_ stream: SCStream, didStopWithError error: Error) {
     worker.async {
       self.accepting = false
-      self.report("采集中断，可以保留已截内容。", nil)
+      self.report(.interrupted("采集中断，可以保留已截内容。"), self.stitcher.width, self.stitcher.height, nil)
     }
   }
   @MainActor func stop(keep: Bool) async throws -> ScrolledImage? {

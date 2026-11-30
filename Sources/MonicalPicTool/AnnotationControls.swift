@@ -45,9 +45,7 @@ extension Controller {
         return true
       }
     }
-    let heading = NSTextField(labelWithString: markID == nil ? name : "修改" + name)
-    heading.font = .systemFont(ofSize: 12, weight: .semibold)
-    stack.addArrangedSubview(heading)
+    stack.setAccessibilityLabel(name + "属性")
 
     func change(_ edit: (inout AnnotationStyle) -> Void) {
       edit(&style)
@@ -127,7 +125,7 @@ extension Controller {
     switch kind {
     case .box:
       let shapes = AnnotationShape.allCases
-      choice("形状", shapes.map(\.rawValue), selected: style.shape.rawValue) { i in
+      choice("类型", shapes.map(\.rawValue), selected: style.shape.rawValue) { i in
         change { $0.shape = shapes[i] }
       }
     case .arrow:

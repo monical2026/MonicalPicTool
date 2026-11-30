@@ -543,7 +543,7 @@ final class ToolStrip: NSStackView {
     if editing {
       buttons.orientation = .horizontal
       buttons.alignment = .centerY
-      buttons.spacing = floatingSelection ? 5 : 9
+      buttons.spacing = floatingSelection ? 10 : 9
       buttons.distribution = .equalSpacing
       alignment = .centerX
       addArrangedSubview(buttons)
@@ -557,7 +557,7 @@ final class ToolStrip: NSStackView {
     appearance = NSAppearance(named: .darkAqua)
   }
   required init?(coder: NSCoder) { nil }
-  func add(_ name: String, _ symbol: String, tip: String? = nil, _ work: @escaping () -> Void) {
+  func add(_ name: String, _ symbol: String, tip: String? = nil, tint: NSColor? = nil, _ work: @escaping () -> Void) {
     let t = ActionTarget { [weak self] in
       self?.beforeAction?()
       work()
@@ -574,7 +574,7 @@ final class ToolStrip: NSStackView {
     b.imagePosition = editing ? .imageOnly : .imageAbove
     if editing {
       b.imageScaling = .scaleProportionallyDown
-      let width = b.widthAnchor.constraint(equalToConstant: floatingSelection ? 34 : 38)
+      let width = b.widthAnchor.constraint(equalToConstant: 38)
       width.isActive = true
       if floatingSelection { buttonWidths.append(width) }
       b.heightAnchor.constraint(equalToConstant: 36).isActive = true
@@ -583,10 +583,7 @@ final class ToolStrip: NSStackView {
     b.font = .systemFont(ofSize: 10)
     b.toolTip = tip ?? name
     b.setAccessibilityLabel(name)
-    if name.contains("复制") {
-      b.contentTintColor = NSColor(srgbRed: 0.76, green: 0.96, blue: 0.48, alpha: 1)
-    }
-    b.primary = !floatingSelection && (name == "编辑" || name.contains("复制"))
+    b.iconColor = tint ?? .white
     if editing { b.style(selected: false) }
     (editing ? buttons : self).addArrangedSubview(b)
     items.append(b)
@@ -605,12 +602,14 @@ final class ToolStrip: NSStackView {
     let dividers = CGFloat(buttons.arrangedSubviews.count) - count
     let gaps = max(0, count + dividers - 1)
     let inner = available - 24 - dividers
-    let spacing = min(5, max(0, (inner - count * 32) / max(1, gaps)))
-    let width = min(34, floor((inner - gaps * spacing) / max(1, count)))
+    let spacing = min(10, max(0, (inner - count * 32) / max(1, gaps)))
+    let width = min(38, floor((inner - gaps * spacing) / max(1, count)))
     buttons.spacing = spacing
     for constraint in buttonWidths { constraint.constant = max(1, width) }
     return NSSize(width: 24 + count * max(1, width) + gaps * spacing + dividers, height: 50)
   }
+  static let cancelColor = NSColor(srgbRed: 1, green: 0.48, blue: 0.45, alpha: 1)
+  static let confirmColor = NSColor(srgbRed: 0.60, green: 0.93, blue: 0.44, alpha: 1)
   static let accent = NSColor(srgbRed: 0.75, green: 0.96, blue: 0.46, alpha: 1)
   func highlight(_ name: String) {
     for (i, b) in items.enumerated() {
@@ -621,17 +620,13 @@ final class ToolStrip: NSStackView {
 }
 
 private final class ToolbarButton: NSButton {
-  var primary = false
+  var iconColor: NSColor = .white
   func style(selected: Bool) {
     isBordered = false
     wantsLayer = true
     layer?.cornerRadius = 7
-    layer?.backgroundColor =
-      (primary
-      ? ToolStrip.accent
-      : selected
-        ? ToolStrip.accent.withAlphaComponent(0.19) : NSColor.clear).cgColor
-    contentTintColor = primary ? .black : selected ? ToolStrip.accent : .white
+    layer?.backgroundColor = (selected ? ToolStrip.accent.withAlphaComponent(0.19) : NSColor.clear).cgColor
+    contentTintColor = selected ? ToolStrip.accent : iconColor
   }
   override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }

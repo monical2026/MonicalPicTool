@@ -15,10 +15,11 @@ extension Controller {
     let rect = window.convertToScreen(overlay.convert(selection, to: nil))
     let mask = ScrollMask(screen: screen.frame, selection: rect)
     do {
-      let rec = try ScrollRecorder(first: v.picture.base) { [weak self, weak mask] state, preview in
+      let rec = try ScrollRecorder(first: v.picture.base) { [weak self, weak mask] state, width, height, preview in
         DispatchQueue.main.async {
           guard self?.generation == token, self?.recorder != nil else { return }
-          self?.recordingLabel?.stringValue = state
+          self?.updateRecordingStatus(state)
+          self?.recordingSize?.stringValue = "\(width) × \(height) px"
           if let preview { mask?.overview.preview = preview }
         }
       }
@@ -42,16 +43,7 @@ extension Controller {
       border.contentView = mask
       border.orderFrontRegardless()
       overlays.append(border)
-      let bar = ToolStrip(editing: true)
-      let label = NSTextField(labelWithString: "可向上或向下滚动…")
-      label.textColor = .white
-      label.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
-      label.widthAnchor.constraint(greaterThanOrEqualToConstant: 255).isActive = true
-      bar.buttons.addArrangedSubview(label)
-      bar.separator()
-      bar.add("编辑", "square.and.pencil", tip: "结束滚动，编辑长图") { [weak self] in self?.finishScrolling()
-      }
-      bar.add("取消", "xmark") { [weak self] in self?.endSession() }
+      let bar = buildRecordingStrip(width: v.picture.base.width, height: v.picture.base.height)
       let hud = NSPanel(
         contentRect: CGRect(origin: .zero, size: bar.fittingSize),
         styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
@@ -64,7 +56,6 @@ extension Controller {
       hud.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
       toolbar = hud
       strip = bar
-      recordingLabel = label
       place(hud, near: rect)
       hud.orderFrontRegardless()
       Task {
@@ -97,11 +88,45 @@ extension Controller {
       }
     } catch { alert(error.localizedDescription) }
   }
+  func buildRecordingStrip(width: Int, height: Int) -> ToolStrip {
+    let bar = ToolStrip(editing: true)
+    let status = NSTextField(labelWithString: "")
+    status.font = .systemFont(ofSize: 13, weight: .semibold)
+    status.widthAnchor.constraint(equalToConstant: 87).isActive = true
+    recordingLabel = status
+    updateRecordingStatus(.capturing)
+    bar.buttons.addArrangedSubview(status)
+    bar.separator()
+    let size = NSTextField(labelWithString: "\(width) × \(height) px")
+    size.textColor = .white
+    size.alignment = .center
+    size.font = .monospacedDigitSystemFont(ofSize: 13, weight: .medium)
+    size.widthAnchor.constraint(equalToConstant: 141).isActive = true
+    size.setAccessibilityLabel("已截尺寸")
+    bar.buttons.addArrangedSubview(size)
+    recordingSize = size
+    bar.separator()
+    bar.add("编辑", "square.and.pencil", tip: "结束滚动，编辑长图") { [weak self] in
+      self?.finishScrolling()
+    }
+    bar.add("取消", "xmark", tip: "取消滚动截图", tint: ToolStrip.cancelColor) { [weak self] in
+      self?.endSession()
+    }
+    return bar
+  }
+
+  func updateRecordingStatus(_ state: ScrollStatus) {
+    recordingLabel?.stringValue = "●  " + state.label
+    recordingLabel?.textColor = state.needsAttention ? .systemOrange : ToolStrip.confirmColor
+    recordingLabel?.toolTip = state.hint
+    recordingLabel?.setAccessibilityLabel(state.label + "。" + state.hint)
+  }
+
   func finishScrolling() {
     guard let rec = recorder, let old = canvas?.picture else { return }
     recorder = nil
     let token = generation
-    recordingLabel?.stringValue = "正在合成长图…"
+    updateRecordingStatus(.finishing)
     Task {
       do {
         guard let img = try await rec.stop(keep: true), generation == token else { return }
@@ -113,7 +138,7 @@ extension Controller {
       } catch {
         if generation == token {
           recorder = rec
-          recordingLabel?.stringValue = "已保留条带，点编辑重试"
+          updateRecordingStatus(.retry)
           alert(error.localizedDescription)
         }
       }
@@ -129,12 +154,10 @@ extension Controller {
     )
     w.title = "长图编辑"
     w.appearance = NSAppearance(named: .aqua)
-    let dimensions = NSTextField(labelWithString: "")
-    dimensions.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
-    dimensions.textColor = .secondaryLabelColor
     let accessory = NSTitlebarAccessoryViewController()
-    accessory.view = dimensions
     accessory.layoutAttribute = .right
+    let titlebarHeight = w.frame.height - w.contentLayoutRect.maxY
+    accessory.view = CanvasSizeReadout(frame: NSRect(x: 0, y: 0, width: 0, height: titlebarHeight))
     w.addTitlebarAccessoryViewController(accessory)
     w.isReleasedWhenClosed = false
     w.delegate = self
@@ -202,12 +225,8 @@ extension Controller {
     updateZoomReadout()
   }
   func updateEditorDimensions(_ size: CGSize) {
-    guard let label = editor?.titlebarAccessoryViewControllers.first?.view as? NSTextField else {
-      return
-    }
-    label.stringValue = "\(Int(size.width)) × \(Int(size.height)) px"
-    label.sizeToFit()
-    label.frame.size.width += 14
+    let readout = editor?.titlebarAccessoryViewControllers.first?.view as? CanvasSizeReadout
+    readout?.update(size)
   }
   func updateZoomReadout() {
     guard let scroller else { return }
@@ -220,6 +239,28 @@ extension Controller {
     minimap?.needsDisplay = true
   }
 }
+private final class CanvasSizeReadout: NSView {
+  private let label = NSTextField(labelWithString: "")
+
+  override init(frame: NSRect) {
+    super.init(frame: frame)
+    label.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+    label.textColor = .secondaryLabelColor
+    label.translatesAutoresizingMaskIntoConstraints = false
+    addSubview(label)
+    NSLayoutConstraint.activate([
+      label.centerYAnchor.constraint(equalTo: centerYAnchor),
+      label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
+    ])
+  }
+  required init?(coder: NSCoder) { nil }
+
+  func update(_ size: CGSize) {
+    label.stringValue = "\(Int(size.width)) × \(Int(size.height)) px"
+    setFrameSize(NSSize(width: ceil(label.fittingSize.width) + 14, height: frame.height))
+  }
+}
+
 @MainActor
 final class MiniMap: NSView {
   weak var app: Controller?

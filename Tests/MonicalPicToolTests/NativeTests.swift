@@ -95,6 +95,11 @@ private func alpha(_ im: CGImage, _ x: Int, _ y: Int) throws -> UInt8 {
     let root = try #require(app.editor?.contentView)
     let zoom = try #require(strip.button(named: "缩小"))
     let done = try #require(strip.button(named: "复制整图"))
+    let cancel = try #require(strip.button(named: "取消"))
+    strip.highlight("文字")
+    #expect(cancel.contentTintColor == ToolStrip.cancelColor)
+    #expect(done.contentTintColor == ToolStrip.confirmColor)
+    #expect(cancel.layer?.backgroundColor?.alpha == 0 && done.layer?.backgroundColor?.alpha == 0)
     #expect(zoom.convert(zoom.bounds, to: root).maxY < scroll.frame.minY)
     #expect(
       abs(zoom.convert(zoom.bounds, to: root).midY - done.convert(done.bounds, to: root).midY) <= 1)
@@ -103,7 +108,64 @@ private func alpha(_ im: CGImage, _ x: Int, _ y: Int) throws -> UInt8 {
     app.zoom(by: 0.8)
     #expect(old != app.zoomReadout?.stringValue)
     let floating = app.buildStrip(long: false)
-    #expect(floating.buttons.spacing <= 5)
+    #expect(floating.buttons.spacing == 10)
+  }
+
+  @Test @MainActor func testLongEditorCanvasSizeStaysCenteredAtRight() throws {
+    _ = nativeTestApplication
+    let app = Controller()
+    app.openLongEditor(Picture(try sheet(240, 480)))
+    defer { app.endSession(restore: false) }
+    let window = try #require(app.editor)
+    let accessory = try #require(window.titlebarAccessoryViewControllers.first)
+    let label = try #require(accessory.view.subviews.compactMap { $0 as? NSTextField }.first)
+    for width in [900, 720] {
+      window.setContentSize(NSSize(width: width, height: 450))
+      app.updateEditorDimensions(CGSize(width: width, height: 106030))
+      window.contentView?.superview?.layoutSubtreeIfNeeded()
+      let rect = label.convert(label.bounds, to: nil)
+      let titlebarMidY = (window.contentLayoutRect.maxY + window.frame.height) / 2
+      #expect(abs(rect.midY - titlebarMidY) <= 1)
+      #expect(window.frame.width - rect.maxX <= 16 && rect.maxX <= window.frame.width)
+      #expect(label.stringValue == "\(width) × 106030 px")
+      #expect(label.frame.width >= label.intrinsicContentSize.width)
+    }
+  }
+
+  @Test @MainActor func testScrollCaptureToolbarEditAndCancel() async throws {
+    _ = nativeTestApplication
+    let board = NSPasteboard.withUniqueName()
+    let app = Controller(clipboard: board)
+    defer {
+      app.endSession(restore: false)
+      board.releaseGlobally()
+    }
+    let image = try sheet(240, 180)
+    for action in ["编辑", "取消"] {
+      let pic = Picture(image)
+      app.canvas = Canvas(frame: image.area, picture: pic, app: app)
+      app.recorder = try ScrollRecorder(first: image) { _, _, _, _ in }
+      let bar = app.buildRecordingStrip(width: image.width, height: image.height)
+      #expect(bar.labels == ["编辑", "取消"])
+      #expect(app.recordingLabel?.stringValue == "●  滚动中")
+      #expect(app.recordingSize?.stringValue == "240 × 180 px")
+      app.updateRecordingStatus(.realign)
+      #expect(app.recordingLabel?.stringValue.contains("回滚") == true)
+      #expect(app.recordingSize?.stringValue == "240 × 180 px")
+      let count = board.changeCount
+      let button = try #require(bar.button(named: action))
+      #expect(button.sendAction(button.action, to: button.target))
+      if action == "编辑" {
+        let deadline = ContinuousClock.now + .seconds(3)
+        while app.editor == nil && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(app.editor != nil && board.changeCount == count)
+        let copy = try #require(app.strip?.button(named: "复制整图"))
+        #expect(copy.sendAction(copy.action, to: copy.target))
+        #expect(board.data(forType: .png) != nil)
+      } else {
+        #expect(app.canvas == nil && app.editor == nil && board.changeCount == count)
+      }
+    }
   }
 
   @Test func testColorsAndCoordinates() throws {
@@ -536,13 +598,13 @@ private func alpha(_ im: CGImage, _ x: Int, _ y: Int) throws -> UInt8 {
     }
     #expect(!bar.labels.contains("选区"))
     try tool("形状")
-    try choose("形状", "五角星")
+    try choose("类型", "五角星")
     try choose("线色", "蓝")
     try choose("粗细", "10 px")
     try choose("描边", "白")
     try drag(30, 30, 95, 105)
     try tool("形状")
-    try choose("形状", "圆形")
+    try choose("类型", "圆形")
     try drag(160, 25, 225, 125)
     #expect(doc.marks.map(\.shape) == [.star, .circle])
     #expect(doc.marks[0].weight == 10 && doc.marks[0].ink == .systemBlue)
@@ -550,7 +612,7 @@ private func alpha(_ im: CGImage, _ x: Int, _ y: Int) throws -> UInt8 {
     try drag(62, 30, 72, 36)
     #expect(doc.marks.count == 2 && abs(doc.marks[0].bounds.minX - 40) < 0.001)
     try drag(72, 36, 72, 36)
-    try choose("形状", "三角形")
+    try choose("类型", "三角形")
     #expect(doc.marks.map(\.shape) == [.triangle, .circle])
     #expect(doc.marks[0].outlineColor == .white)
     try tool("画笔")
@@ -657,6 +719,8 @@ private func alpha(_ im: CGImage, _ x: Int, _ y: Int) throws -> UInt8 {
     try click("箭头")
     let controls = try #require(
       app.annotationPopover?.contentViewController?.view.subviews.first as? NSStackView)
+    #expect(controls.arrangedSubviews.first is NSStackView)
+    #expect(!controls.arrangedSubviews.contains { $0 is NSTextField })
     if let container = controls.superview {
       container.layoutSubtreeIfNeeded()
       #expect(controls.frame == container.bounds.insetBy(dx: 16, dy: 16))
@@ -716,9 +780,10 @@ private func alpha(_ im: CGImage, _ x: Int, _ y: Int) throws -> UInt8 {
       let size = bar.selectionSize(available: available)
       host.setContentSize(size)
       bar.layoutSubtreeIfNeeded()
-      #expect(bar.arrangedSubviews.count == 1 && size.width <= min(550, available))
+      #expect(bar.arrangedSubviews.count == 1 && size.width <= min(660, available))
       let buttons = bar.labels.compactMap { bar.button(named: $0) }
       #expect(buttons.count == 13)
+      if available == 870 { #expect(size.width == 660 && bar.buttons.spacing == 10) }
       for b in buttons {
         let frame = b.convert(b.bounds, to: bar)
         let aligned = bar.convert(b.alignmentRect(forFrame: b.frame), from: b.superview)
@@ -729,7 +794,9 @@ private func alpha(_ im: CGImage, _ x: Int, _ y: Int) throws -> UInt8 {
     }
     let done = try #require(bar.button(named: "复制"))
     let cancel = try #require(bar.button(named: "取消"))
-    #expect(done.contentTintColor == cancel.contentTintColor)
+    bar.highlight("形状")
+    #expect(done.contentTintColor == ToolStrip.confirmColor)
+    #expect(cancel.contentTintColor == ToolStrip.cancelColor)
     #expect(done.layer?.backgroundColor == cancel.layer?.backgroundColor)
     let pic = Picture(try sheet(200, 130))
     app.openLongEditor(pic)

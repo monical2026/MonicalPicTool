@@ -41,6 +41,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
   var pins: [NSWindow] = []
   var recorder: ScrollRecorder?
   var recordingLabel: NSTextField?
+  var recordingSize: NSTextField?
   var languageTask: Task<Void, Never>?
   var regionAction: ((CGRect?) -> Void)?
   var languageResults: ([Block], [String])?
@@ -227,6 +228,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     if let rec = recorder { Task { _ = try? await rec.stop(keep: false) } }
     recorder = nil
     recordingLabel = nil
+    recordingSize = nil
     toolbar?.orderOut(nil)
     toolbar = nil
     strip = nil
@@ -338,10 +340,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
       }
     }
     bar.separator()
-    bar.add("钉图", "pin") { [weak self] in self?.pin() }
+    bar.add("钉图", ToolbarGlyph.diagonalPin.rawValue) { [weak self] in self?.pin() }
     bar.add("保存", "square.and.arrow.down") { [weak self] in self?.save() }
-    bar.add("取消", "xmark") { [weak self] in self?.endSession() }
-    bar.add(long ? "复制整图" : "复制", "checkmark") { [weak self] in self?.copyPicture() }
+    bar.add("取消", "xmark", tint: ToolStrip.cancelColor) { [weak self] in self?.endSession() }
+    bar.add(long ? "复制整图" : "复制", "checkmark", tint: ToolStrip.confirmColor) { [weak self] in self?.copyPicture() }
     return bar
   }
   func anchor() -> CGRect {
