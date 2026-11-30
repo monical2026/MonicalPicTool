@@ -10,12 +10,35 @@ struct ToolError: LocalizedError {
 
 let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
 func bitmap(_ width: Int, _ height: Int) -> CGContext? {
-  guard width > 0, height > 0, width <= 65535, height <= 65535, width * height <= 40_000_000 else {
-    return nil
+  guard width > 0, height > 0, width <= Int(Int32.max), height <= Int(Int32.max) else { return nil }
+  let (bytes, overflow) = (width * 4).multipliedReportingOverflow(by: height)
+  guard !overflow else { return nil }
+  let info = CGImageAlphaInfo.premultipliedLast.rawValue
+  if bytes <= 160_000_000 {
+    return CGContext(
+      data: nil, width: width, height: height, bitsPerComponent: 8,
+      bytesPerRow: width * 4, space: srgb, bitmapInfo: info)
   }
-  return CGContext(
-    data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
-    space: srgb, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+  // Reserve real disk blocks before mapping. An out-of-space error is recoverable here,
+  // whereas a sparse mapping can raise SIGBUS on the first write to an unbacked page.
+  guard let file = tmpfile() else { return nil }
+  defer { fclose(file) }
+  let fd = fileno(file)
+  var allocation = fstore_t()
+  allocation.fst_flags = UInt32(F_ALLOCATEALL)
+  allocation.fst_posmode = F_PEOFPOSMODE
+  allocation.fst_length = off_t(bytes)
+  guard fcntl(fd, F_PREALLOCATE, &allocation) == 0, ftruncate(fd, off_t(bytes)) == 0,
+    let ptr = mmap(nil, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0), ptr != MAP_FAILED
+  else { return nil }
+  let context = CGContext(
+    data: ptr, width: width, height: height, bitsPerComponent: 8,
+    bytesPerRow: width * 4, space: srgb, bitmapInfo: info,
+    releaseCallback: { size, data in
+      if let data { munmap(data, Int(bitPattern: size)) }
+    }, releaseInfo: UnsafeMutableRawPointer(bitPattern: bytes))
+  if context == nil { munmap(ptr, bytes) }
+  return context
 }
 
 // All editor and image coordinates have their origin at the top left.
@@ -29,7 +52,7 @@ func drawImage(_ image: CGImage, in rect: CGRect, context: CGContext) {
 
 func renderBitmap(_ size: CGSize, _ draw: (CGContext) -> Void) throws -> CGImage {
   guard let c = bitmap(Int(ceil(size.width)), Int(ceil(size.height))) else {
-    throw ToolError("图片超出本机版支持的成图范围，请缩小选区或减少留白。")
+    throw ToolError("无法创建成图，请检查可用磁盘空间和内存。")
   }
   c.translateBy(x: 0, y: CGFloat(c.height))
   c.scaleBy(x: 1, y: -1)
@@ -257,7 +280,10 @@ final class Picture {
     CGSize(width: CGFloat(base.width) + pad * 2, height: CGFloat(base.height) + pad * 2)
   }
   func savePNG(to url: URL) throws { try pngData(render()).write(to: url, options: .atomic) }
-  func render() throws -> CGImage { try renderBitmap(size) { self.draw(in: $0) } }
+  func render() throws -> CGImage {
+    if case .rectangle = outline, !card.enabled, marks.isEmpty, logo == nil { return base }
+    return try renderBitmap(size) { self.draw(in: $0) }
+  }
   func draw(in c: CGContext, omittingText id: UUID? = nil) {
     let mask = outline.path(in: base.area)
     if card.enabled {

@@ -5,7 +5,7 @@ import ScreenCaptureKit
 
 // Match actual overlapping pixels, independently of wheel speed or device.
 private struct Signature {
-  let width = 24
+  let width = 48
   let height: Int
   let pixels: [UInt8]
   init(_ image: CGImage, height: Int) throws {
@@ -33,7 +33,7 @@ private struct Signature {
     for y in stride(from: start, to: end, by: strideY) {
       let a = y * width
       let b = (y + shift) * width
-      for x in 2..<(width - 2) {
+      for x in 0..<width {
         total += abs(Int(pixels[a + x]) - Int(before.pixels[b + x]))
         samples += 1
       }
@@ -41,11 +41,81 @@ private struct Signature {
     return Double(total) / Double(max(1, samples))
   }
 }
+struct ScrollPreview: Sendable {
+  let image: CGImage
+  let viewport: Range<Double>
+}
+
 final class Stitcher {
   private var coarse: Signature?, fine: Signature?
-  private var chunks: [(URL, Int)] = []
+  // All row coordinates are relative to the top of the first viewport.
+  private var chunks: [(file: URL, y: Int, height: Int)] = []
+  private var topEdge: CGImage?, bottomEdge: CGImage?
+  private var top = 0
+  var initialFrameOffset: Int { -top }
   private let dir: URL
   private var position = 0
+  private var thumbnail: CGImage?
+  private var previewRows = 0..<0
+  var preview: ScrollPreview? {
+    guard let thumbnail, let fine, !previewRows.isEmpty else { return nil }
+    let start = Double(position - previewRows.lowerBound) / Double(previewRows.count)
+    let end = Double(position - previewRows.lowerBound + fine.height) / Double(previewRows.count)
+    return ScrollPreview(image: thumbnail, viewport: start..<end)
+  }
+
+  // Cache a readable neighborhood, not a bitmap whose height grows with the whole capture.
+  private func updateOverview(_ frame: CGImage, at row: Int, replacing fresh: Range<Int>? = nil) {
+    let scale = min(1, 448 / CGFloat(width), 768 / CGFloat(frame.height))
+    func px(_ y: Int) -> Int { Int((CGFloat(y) * scale).rounded()) }
+    let span = min(height, Int(1536 / scale))
+    let margin = (span - frame.height) / 4
+    if fresh == nil, previewRows.lowerBound <= max(top, row - margin),
+      previewRows.upperBound >= min(top + height, row + frame.height + margin)
+    {
+      return
+    }
+    let start = min(max(top, row - (span - frame.height) / 2), top + height - span)
+    let window = start..<(start + span)
+    let w = max(1, px(width))
+    guard let context = bitmap(w, max(1, px(window.upperBound) - px(start))) else { return }
+    func dest(_ rows: Range<Int>) -> CGRect {
+      CGRect(
+        x: 0, y: px(window.upperBound) - px(rows.upperBound), width: w,
+        height: px(rows.upperBound) - px(rows.lowerBound))
+    }
+    let incoming = fresh ?? previewRows
+    let canReuse =
+      thumbnail != nil && incoming.lowerBound <= previewRows.upperBound
+      && incoming.upperBound >= previewRows.lowerBound
+      && min(previewRows.lowerBound, incoming.lowerBound) <= start
+      && max(previewRows.upperBound, incoming.upperBound) >= window.upperBound
+    if canReuse, let thumbnail {
+      context.draw(thumbnail, in: dest(previewRows))
+      if let fresh {
+        context.clip(to: dest(fresh))
+        context.interpolationQuality = .medium
+        context.draw(frame, in: dest(row..<(row + frame.height)))
+      }
+    } else if let fresh, fresh.lowerBound <= start, fresh.upperBound >= window.upperBound {
+      context.draw(frame, in: dest(row..<(row + frame.height)))
+    } else {
+      // Returning to an older passage: read just the strips that intersect this window.
+      guard let topEdge, let bottomEdge else { return }
+      context.interpolationQuality = .medium
+      context.draw(topEdge, in: dest(top..<(top + topEdge.height)))
+      context.draw(bottomEdge, in: dest((top + height - bottomEdge.height)..<(top + height)))
+      for chunk in chunks where window.overlaps(chunk.y..<(chunk.y + chunk.height)) {
+        autoreleasepool {
+          if let image = try? readStrip(chunk.file) {
+            context.draw(image, in: dest(chunk.y..<(chunk.y + chunk.height)))
+          }
+        }
+      }
+    }
+    thumbnail = context.makeImage()
+    previewRows = window
+  }
   private(set) var height = 0, width = 0
   init(temporaryRoot: URL = FileManager.default.temporaryDirectory) throws {
     dir = temporaryRoot.appendingPathComponent(
@@ -58,68 +128,139 @@ final class Stitcher {
     guard image.height >= 32, image.width >= 16 else { throw ToolError("滚动选区太小。") }
     let current = try Signature(image, height: min(320, image.height))
     let native = try Signature(image, height: image.height)
+    let head = image.height / 8
+    let foot = image.height / 16
+    func rows(_ y: Int, _ count: Int) throws -> CGImage {
+      guard let band = image.cropping(to: CGRect(x: 0, y: y, width: image.width, height: count))
+      else {
+        throw ToolError("无法读取滚动帧。")
+      }
+      return band
+    }
     guard let coarse, let fine else {
       width = image.width
-      try appendStrip(image)
+      let header = try rows(0, head)
+      let footer = try rows(image.height - foot, foot)
+      try store(rows(head, image.height - head - foot), at: head)
+      topEdge = header
+      bottomEdge = footer
+      height = image.height
+      updateOverview(image, at: 0, replacing: 0..<height)
       self.coarse = current
       self.fine = native
-      return "手动滚动"
+      return "可向上或向下滚动"
     }
     guard image.width == width, native.height == fine.height else { throw ToolError("滚动区域尺寸已变化。") }
     if native.difference(from: fine, shift: 0) < 0.35 { return "等待滚动" }
     let limit = current.height * 2 / 3
+    // Repeated lines of text often rank ahead of the true match after downsampling.
+    // Refine several distinct peaks at native row resolution before deciding uniqueness.
     let candidates = (-limit...limit).map { ($0, current.difference(from: coarse, shift: $0)) }
-    guard let best = candidates.min(by: { $0.1 < $1.1 }) else { return "请慢慢回滚衔接" }
-    let runner = candidates.filter { abs($0.0 - best.0) > 3 }.map(\.1).min() ?? .infinity
-    guard best.1 < 22, runner > best.1 * 1.22 + 0.45 else { return "位置不确定，请回滚到上一段再慢滚" }
+      .sorted { $0.1 < $1.1 }
     let ratio = Double(native.height) / Double(current.height)
-    let guess = Int((Double(best.0) * ratio).rounded())
     let radius = Int(ceil(ratio)) * 2
-    guard
-      let exact = ((guess - radius)...(guess + radius)).map({
-        ($0, native.difference(from: fine, shift: $0, dense: true))
-      }).min(by: { $0.1 < $1.1 }), exact.1 < 12
-    else { return "接缝不清，请回滚衔接" }
-    let next = position + exact.0
-    guard next >= 0 else { return "已到本次截图起点" }
-    let extra = next + image.height - height
-    if extra > 0 {
-      guard extra <= image.height,
-        let band = image.cropping(
-          to: CGRect(x: 0, y: image.height - extra, width: width, height: extra))
-      else { return "请回滚衔接" }
-      try appendStrip(band)
+    var peaks: [Int] = []
+    var matches: [(shift: Int, error: Double)] = []
+    for (shift, score) in candidates where score < 22 {
+      guard peaks.allSatisfy({ abs($0 - shift) > 3 }) else { continue }
+      peaks.append(shift)
+      let guess = Int((Double(shift) * ratio).rounded())
+      if let best = ((guess - radius)...(guess + radius)).map({
+        (shift: $0, error: native.difference(from: fine, shift: $0, dense: true))
+      }).min(by: { $0.error < $1.error }) {
+        matches.append(best)
+      }
+      if peaks.count == 10 { break }
+    }
+    guard let exact = matches.min(by: { $0.error < $1.error }), exact.error < 12 else {
+      return "接缝不清，请回滚衔接"
+    }
+    let runner = matches.filter { abs($0.shift - exact.shift) > 3 }.map(\.error).min() ?? .infinity
+    guard runner > exact.error * 1.22 + 0.08 else { return "位置不确定，请回滚到上一段再慢滚" }
+    let next = position + exact.shift
+    let previousTop = top
+    let bottom = top + height
+    let above = max(0, top - next)
+    let below = max(0, next + image.height - bottom)
+    // Keep viewport edges only at the two extremes, so fixed toolbars do not repeat at seams.
+    if above > 0 {
+      let header = try rows(0, head)
+      try store(rows(head, above), at: next + head)
+      topEdge = header
+      top = next
+      height += above
+      updateOverview(
+        image, at: next, replacing: next..<(previousTop + head))
+    } else if below > 0 {
+      let footer = try rows(image.height - foot, foot)
+      try store(rows(image.height - foot - below, below), at: bottom - foot)
+      bottomEdge = footer
+      height += below
+      updateOverview(
+        image, at: next, replacing: (bottom - foot)..<(next + image.height))
+    } else {
+      updateOverview(image, at: next)
     }
     position = next
     self.coarse = current
     self.fine = native
-    return extra > 0 ? "已接续" : "已去除重复段"
+    if above > 0 { return "已向上接续" }
+    return below > 0 ? "已向下接续" : "已去除重复段"
   }
-  private func appendStrip(_ image: CGImage) throws {
-    guard height + image.height <= 32000, width * (height + image.height) <= 24_000_000 else {
-      throw ToolError("已达本次长图尺寸上限，可保留现有内容。")
-    }
+  private func readStrip(_ url: URL) throws -> CGImage {
+    guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+      let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
+    else { throw ToolError("无法读取临时条带。") }
+    return image
+  }
+  private func store(_ image: CGImage, at y: Int) throws {
     let url = dir.appendingPathComponent(String(chunks.count) + ".png")
     try pngData(image).write(to: url, options: .atomic)
-    chunks.append((url, image.height))
-    height += image.height
+    chunks.append((url, y, image.height))
   }
   func finish() throws -> CGImage {
-    guard height > 0, let c = bitmap(width, height) else { throw ToolError("尚未取得有效的滚动内容。") }
-    var y = height
-    for (url, h) in chunks {
-      try autoreleasepool {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-          let strip = CGImageSourceCreateImageAtIndex(source, 0, nil)
-        else { throw ToolError("无法读取临时条带。") }
-        y -= h
-        c.draw(strip, in: CGRect(x: 0, y: y, width: width, height: h))
-      }
+    guard let topEdge, let bottomEdge else {
+      throw ToolError("尚未取得有效的滚动内容。")
+    }
+    guard let c = bitmap(width, height) else { throw ToolError("无法合成长图，请检查可用磁盘空间和内存。") }
+    func draw(_ strip: CGImage, at row: Int) {
+      c.draw(
+        strip, in: CGRect(x: 0, y: height - row - strip.height, width: width, height: strip.height))
+    }
+    draw(topEdge, at: 0)
+    draw(bottomEdge, at: height - bottomEdge.height)
+    for chunk in chunks.sorted(by: { $0.y < $1.y }) {
+      try autoreleasepool { draw(try readStrip(chunk.file), at: chunk.y - top) }
     }
     guard let image = c.makeImage() else { throw ToolError("无法合成长图。") }
     return image
   }
 }
+struct ScrolledImage {
+  let image: CGImage
+  let initialFrameOffset: Int
+
+  func picture(from original: Picture) -> Picture {
+    var outline = original.outline
+    if case .free(let points) = outline {
+      let extra = CGFloat(image.height - original.base.height)
+      let mid = CGFloat(original.base.height) / 2
+      outline = .free(points.map { $0.y >= mid ? $0.offset(0, extra) : $0 })
+    }
+    let result = Picture(image, outline: outline)
+    let dy = CGFloat(initialFrameOffset)
+    result.marks = original.marks.map { old in
+      var mark = old
+      mark.points = old.points.map { $0.offset(0, dy) }
+      mark.replacedRect = old.replacedRect?.offsetBy(dx: 0, dy: dy)
+      return mark
+    }
+    result.card = original.card
+    result.logo = original.logo
+    return result
+  }
+}
+
 final class ScrollRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
   private let worker = DispatchQueue(label: "monical.scroll.frames")
   private let ci = CIContext(options: [.cacheIntermediates: false])
@@ -129,12 +270,13 @@ final class ScrollRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
   @MainActor private var startup: Task<Void, Error>?
   @MainActor private var ended = false
   private var accepting = true
-  let report: @Sendable (String) -> Void
-  init(first: CGImage, report: @escaping @Sendable (String) -> Void) throws {
+  let report: @Sendable (String, ScrollPreview?) -> Void
+  init(first: CGImage, report: @escaping @Sendable (String, ScrollPreview?) -> Void) throws {
     self.report = report
     stitcher = try Stitcher()
     super.init()
     _ = try stitcher.append(first)
+    report("已截 \(first.width) × \(first.height) px", stitcher.preview)
   }
   @MainActor func start(filter: SCContentFilter, rect: CGRect, width: Int, height: Int) async throws
   {
@@ -172,33 +314,40 @@ final class ScrollRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
       guard let image = ci.createCGImage(frame, from: frame.extent) else { return }
       do {
         let state = try stitcher.append(image)
-        report("\(stitcher.width) × \(stitcher.height) · " + state)
+        report("已截 \(stitcher.width) × \(stitcher.height) px · " + state, stitcher.preview)
       } catch {
         accepting = false
-        report(error.localizedDescription)
+        report(error.localizedDescription, nil)
       }
     }
   }
   func stream(_ stream: SCStream, didStopWithError error: Error) {
     worker.async {
       self.accepting = false
-      self.report("采集中断，可以保留已截内容。")
+      self.report("采集中断，可以保留已截内容。", nil)
     }
   }
-  @MainActor func stop(keep: Bool) async throws -> CGImage? {
-    guard !ended else { return nil }
-    ended = true
-    if let startup { _ = try? await startup.value }
-    if let stream {
-      try? await stream.stopCapture()
-      try? stream.removeStreamOutput(self, type: .screen)
+  @MainActor func stop(keep: Bool) async throws -> ScrolledImage? {
+    if !ended {
+      ended = true
+      if let startup { _ = try? await startup.value }
+      if let stream {
+        try? await stream.stopCapture()
+        try? stream.removeStreamOutput(self, type: .screen)
+      }
+      stream = nil
+      startup = nil
     }
-    stream = nil
-    startup = nil
     return try await withCheckedThrowingContinuation { continuation in
       worker.async {
         self.accepting = false
-        do { continuation.resume(returning: try keep ? self.stitcher.finish() : nil) } catch {
+        do {
+          continuation.resume(
+            returning: try keep
+              ? ScrolledImage(
+                image: self.stitcher.finish(), initialFrameOffset: self.stitcher.initialFrameOffset)
+              : nil)
+        } catch {
           continuation.resume(throwing: error)
         }
       }

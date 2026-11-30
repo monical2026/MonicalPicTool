@@ -203,6 +203,7 @@ extension Controller {
     if let v = canvas {
       if editor != nil {
         v.setFrameSize(v.picture.size)
+        updateEditorDimensions(v.picture.size)
       } else if let r = sourceRect, let overlay {
         let pad = v.picture.pad / overlay.sx
         v.frame = r.insetBy(dx: -pad, dy: -pad)
@@ -318,14 +319,24 @@ extension Controller {
     refreshThumbnail()
   }
   func showText(_ blocks: [Block], translations: [String], comparison: Bool = false) {
-    let (p, s) = panel(translations.isEmpty ? "提取文字 · 本机" : "文字翻译")
+    let (p, s) = panel(translations.isEmpty ? "提取文字" : "文字翻译", width: 360)
+    p.appearance = NSAppearance(named: .darkAqua)
+    p.titlebarAppearsTransparent = true
+    p.backgroundColor = NSColor(srgbRed: 0.14, green: 0.16, blue: 0.16, alpha: 1)
+    s.wantsLayer = true
+    s.layer?.backgroundColor = p.backgroundColor.cgColor
+    s.edgeInsets = NSEdgeInsets(top: 12, left: 16, bottom: 14, right: 16)
     p.identifier = NSUserInterfaceItemIdentifier("language")
     languageResults = (blocks, translations)
     func textSection(_ title: String, _ value: String) {
-      s.addArrangedSubview(NSTextField(labelWithString: title))
+      if !translations.isEmpty { s.addArrangedSubview(NSTextField(labelWithString: title)) }
       let sc = NSScrollView()
+      sc.drawsBackground = false
+      sc.autohidesScrollers = true
       sc.hasVerticalScroller = true
       let tv = NSTextView(frame: CGRect(x: 0, y: 0, width: 252, height: 85))
+      tv.drawsBackground = false
+      tv.textColor = .white
       tv.isEditable = false
       tv.isSelectable = true
       tv.isVerticallyResizable = true
@@ -334,14 +345,13 @@ extension Controller {
       tv.font = .systemFont(ofSize: 13)
       tv.string = value
       sc.documentView = tv
-      sc.widthAnchor.constraint(equalToConstant: 255).isActive = true
+      sc.widthAnchor.constraint(equalToConstant: 328).isActive = true
       sc.heightAnchor.constraint(equalToConstant: 85).isActive = true
       s.addArrangedSubview(sc)
-      addButton(s, "复制" + title) {
-        let pb = self.clipboard
-        pb.clearContents()
-        pb.setString(value, forType: .string)
-      }
+      let copy = CopyTextButton(label: "复制" + title, text: value, clipboard: clipboard)
+      let row = NSStackView(views: [NSView(), copy])
+      s.addArrangedSubview(row)
+      row.widthAnchor.constraint(equalTo: sc.widthAnchor).isActive = true
     }
     if translations.isEmpty {
       textSection("原文", blocks.map(\.text).joined(separator: "\n"))
@@ -357,5 +367,58 @@ extension Controller {
       textSection("译文", translations.joined(separator: "\n"))
     }
     showPanel(p, s)
+  }
+}
+
+@MainActor
+final class CopyTextButton: NSButton {
+  private let label: String
+  private let value: String
+  private let clipboard: NSPasteboard
+  private var reset: Timer?
+
+  init(label: String, text: String, clipboard: NSPasteboard) {
+    self.label = label
+    self.value = text
+    self.clipboard = clipboard
+    super.init(frame: .zero)
+    target = self
+    action = #selector(copyText)
+    isBordered = false
+    imagePosition = .imageLeading
+    wantsLayer = true
+    layer?.cornerRadius = 7
+    widthAnchor.constraint(equalToConstant: 104).isActive = true
+    heightAnchor.constraint(equalToConstant: 32).isActive = true
+    update(label, symbol: "doc.on.doc", success: false)
+  }
+
+  required init?(coder: NSCoder) { nil }
+  private func update(_ caption: String, symbol: String, success: Bool) {
+    title = caption
+    let ink = success ? NSColor.black : .white
+    attributedTitle = NSAttributedString(
+      string: caption,
+      attributes: [
+        .foregroundColor: ink, .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
+      ])
+    image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+    contentTintColor = ink
+    layer?.backgroundColor = (success ? ToolStrip.accent : NSColor(white: 0.23, alpha: 1)).cgColor
+    setAccessibilityLabel(caption)
+  }
+  @objc private func copyText() {
+    reset?.invalidate()
+    clipboard.clearContents()
+    let ok = clipboard.setString(value, forType: .string)
+    update(ok ? "已复制" : "复制失败", symbol: ok ? "checkmark" : "exclamationmark.circle", success: ok)
+    let timer = Timer(timeInterval: 2, repeats: false) { [weak self] _ in
+      MainActor.assumeIsolated {
+        guard let self else { return }
+        self.update(self.label, symbol: "doc.on.doc", success: false)
+      }
+    }
+    reset = timer
+    RunLoop.main.add(timer, forMode: .common)
   }
 }

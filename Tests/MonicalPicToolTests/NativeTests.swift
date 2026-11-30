@@ -39,6 +39,73 @@ private func alpha(_ im: CGImage, _ x: Int, _ y: Int) throws -> UInt8 {
 }()
 
 @Suite(.serialized) struct NativeTests {
+  @Test func testBidirectionalReplayOfRetinaReader() throws {
+    let project = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+      .deletingLastPathComponent().deletingLastPathComponent()
+    let fixture = project.appendingPathComponent(
+      "docs/plans/macos-capture/evidence/authorized-scroll.png")
+    let source = try #require(CGImageSourceCreateWithURL(fixture as CFURL, nil))
+    let original = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
+    let stitcher = try Stitcher()
+    let viewportHeight = 960
+    let last = original.height - viewportHeight
+    let offsets = [
+      1000, 770, 510, 250, 0, 230, 470, 700, 950, 1210, 1440, 1290, 1530,
+      1770, 2000, 2260, last,
+    ]
+    for y in offsets {
+      let frame = try #require(
+        original.cropping(
+          to: CGRect(
+            x: 0, y: y, width: original.width, height: viewportHeight)))
+      _ = try stitcher.append(frame)
+    }
+    #expect(stitcher.initialFrameOffset == offsets[0])
+    #expect(stitcher.height == original.height)
+    #expect(try pixels(stitcher.finish()) == pixels(original))
+  }
+
+  @Test @MainActor func testOverviewFollowsAcceptedViewportAndToolbarLayout() throws {
+    _ = nativeTestApplication
+    let src = try sheet(480, 1400)
+    let stitch = try Stitcher()
+    var lastThumbnail: CGImage?
+    for y in [400, 285, 160, 285, 400, 535] {
+      let crop = try #require(src.cropping(to: CGRect(x: 0, y: y, width: 480, height: 430)))
+      _ = try stitch.append(crop)
+      let summary = try #require(stitch.preview)
+      let start = y - (400 - stitch.initialFrameOffset)
+      #expect(abs(summary.viewport.lowerBound - Double(start) / Double(stitch.height)) < 0.0001)
+      #expect(
+        abs(summary.viewport.upperBound - Double(start + 430) / Double(stitch.height)) < 0.0001)
+      if y == 160 { lastThumbnail = summary.image }
+      if y == 285, let lastThumbnail { #expect(lastThumbnail === summary.image) }
+    }
+    let monitor = CGRect(x: -1000, y: 90, width: 1000, height: 700)
+    let mask = ScrollMask(
+      screen: monitor, selection: CGRect(x: -820, y: 190, width: 480, height: 430))
+    #expect(mask.overview.frame.size == CGSize(width: 232, height: 430))
+    #expect(!mask.overview.frame.intersects(mask.selection))
+    #expect(mask.bounds.contains(mask.overview.frame))
+    let app = Controller()
+    app.openLongEditor(Picture(src))
+    defer { app.endSession(restore: false) }
+    let strip = try #require(app.strip)
+    let scroll = try #require(app.scroller)
+    let root = try #require(app.editor?.contentView)
+    let zoom = try #require(strip.button(named: "缩小"))
+    let done = try #require(strip.button(named: "复制整图"))
+    #expect(zoom.convert(zoom.bounds, to: root).maxY < scroll.frame.minY)
+    #expect(
+      abs(zoom.convert(zoom.bounds, to: root).midY - done.convert(done.bounds, to: root).midY) <= 1)
+    #expect(done.convert(done.bounds, to: root).maxX <= root.bounds.maxX)
+    let old = app.zoomReadout?.stringValue
+    app.zoom(by: 0.8)
+    #expect(old != app.zoomReadout?.stringValue)
+    let floating = app.buildStrip(long: false)
+    #expect(floating.buttons.spacing >= 8)
+  }
+
   @Test func testColorsAndCoordinates() throws {
     let image = try renderBitmap(CGSize(width: 180, height: 100)) { c in
       c.setFillColor(NSColor(srgbRed: 1, green: 0, blue: 0, alpha: 1).cgColor)
@@ -154,10 +221,52 @@ private func alpha(_ im: CGImage, _ x: Int, _ y: Int) throws -> UInt8 {
     _ = try builder.append(frame(500))
     #expect(builder.height == 900)
   }
+  @Test func testBidirectionalStitchingAndOriginalAnnotations() throws {
+    let page = try sheet(360, 2400)
+    let h = 400
+    func frame(_ y: Int) throws -> CGImage {
+      try #require(page.cropping(to: CGRect(x: 0, y: y, width: page.width, height: h)))
+    }
+    for offsets in [
+      [680, 590, 490, 310, 170, 40],
+      [680, 770, 930, 820, 690, 550, 430, 380],
+      [680, 540, 410, 280, 280, 420, 600, 745, 910, 1060, 950, 780, 610, 420, 270, 130, 30],
+    ] {
+      let stitch = try Stitcher()
+      var top = offsets[0]
+      var bottom = top + h
+      for y in offsets {
+        _ = try stitch.append(frame(y))
+        top = min(y, top)
+        bottom = max(y + h, bottom)
+        #expect(stitch.height == bottom - top)
+        #expect(stitch.initialFrameOffset == offsets[0] - top)
+      }
+      let output = try stitch.finish()
+      let expected = try #require(
+        page.cropping(to: CGRect(x: 0, y: top, width: page.width, height: bottom - top)))
+      #expect(try pixels(output) == pixels(expected))
+      let original = try Picture(frame(offsets[0]))
+      let r = CGRect(x: 20, y: 50, width: 80, height: 25)
+      original.marks = [
+        Mark(
+          kind: .translation, points: [r.origin, CGPoint(x: r.maxX, y: r.maxY)], replacedRect: r),
+        Mark(kind: .mosaic, points: [CGPoint(x: 10, y: 80)]),
+      ]
+      let result = ScrolledImage(image: output, initialFrameOffset: stitch.initialFrameOffset)
+        .picture(from: original)
+      let dy = CGFloat(offsets[0] - top)
+      #expect(result.marks[0].replacedRect == r.offsetBy(dx: 0, dy: dy))
+      #expect(result.marks[0].points[0] == r.origin.offset(0, dy))
+      #expect(result.marks[1].points[0] == CGPoint(x: 10, y: 80 + dy))
+      #expect(original.marks[0].points[0] == r.origin)
+    }
+  }
+
   @Test func testPinnedHeaderAndStationaryFrames() throws {
     let src = try sheet(360, 1100)
     let s = try Stitcher()
-    for y in [0, 80, 150, 235, 235, 300] {
+    for y in [150, 80, 0, 70, 150, 235, 235, 300] {
       let part = src.cropping(to: CGRect(x: 0, y: y, width: 360, height: 400))!
       let frame = try renderBitmap(part.dimensions) { c in
         drawImage(part, in: part.area, context: c)
@@ -561,7 +670,7 @@ private func alpha(_ im: CGImage, _ x: Int, _ y: Int) throws -> UInt8 {
       }
     }
     let stitcher = try Stitcher()
-    for y in [0, 34, 110, 157, 218, 299, 339, 401, 503, 518, 648, 762] {
+    for y in [299, 218, 157, 110, 34, 0, 110, 218, 339, 401, 503, 518, 648, 762] {
       _ = try stitcher.append(article.cropping(to: CGRect(x: 0, y: y, width: 620, height: 420))!)
     }
     #expect(stitcher.height == 1182)
@@ -569,30 +678,65 @@ private func alpha(_ im: CGImage, _ x: Int, _ y: Int) throws -> UInt8 {
       try pixels(stitcher.finish())
         == pixels(article.cropping(to: CGRect(x: 0, y: 0, width: 620, height: 1182))!))
   }
-  @Test func testLongResourceBoundaryAndCleanup() throws {
+  @Test @MainActor func testLongCaptureBeyondFormerLimitsAndCleanup() throws {
+    _ = nativeTestApplication
     let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: false)
     defer { try? FileManager.default.removeItem(at: tmp) }
-    let source = try sheet(180, 32200)
+    let w = 700
+    let h = 68_800
+    let viewport = 800
+    let source = try sheet(w, h)
     var builder: Stitcher? = try Stitcher(temporaryRoot: tmp)
-    for y in stride(from: 0, through: 31400, by: 200) {
+    // Start in the middle, pass both old capture limits, then extend all the way up.
+    let offsets =
+      Array(stride(from: 34000, through: h - viewport, by: 400))
+      + Array(stride(from: h - viewport, through: 0, by: -400))
+    for y in offsets {
       try autoreleasepool {
-        let crop = source.cropping(to: CGRect(x: 0, y: y, width: 180, height: 600))!
+        let crop = try #require(source.cropping(to: CGRect(x: 0, y: y, width: w, height: viewport)))
         _ = try builder!.append(crop)
+        let preview = try #require(builder!.preview)
+        #expect(preview.image.width == 448)
+        #expect(preview.image.height <= 1537)
+        #expect(preview.viewport.lowerBound >= 0 && preview.viewport.upperBound <= 1)
       }
     }
-    #expect(builder?.height == 32000)
-    do {
-      _ = try builder!.append(source.cropping(to: CGRect(x: 0, y: 31600, width: 180, height: 600))!)
-      Issue.record("应保留上限内的长图")
-    } catch {}
+    #expect(builder?.height == h)
+    #expect(builder?.initialFrameOffset == 34000)
     let result = try builder!.finish()
-    #expect(result.height == 32000)
-    #expect(
-      try pixels(result)
-        == pixels(source.cropping(to: CGRect(x: 0, y: 0, width: 180, height: 32000))!))
     builder = nil
     #expect(try FileManager.default.contentsOfDirectory(atPath: tmp.path).isEmpty)
+    #expect(result.dimensions == source.dimensions)
+    // Compare the entire output without allocating another pair of full-size buffers.
+    for y in stride(from: 0, to: h, by: 1024) {
+      try autoreleasepool {
+        let rect = CGRect(x: 0, y: y, width: w, height: min(1024, h - y))
+        let actual = try pixels(result.cropping(to: rect)!)
+        let expected = try pixels(source.cropping(to: rect)!)
+        #expect(actual == expected)
+      }
+    }
+    let doc = Picture(result)
+    let pt = CGPoint(x: 40, y: h - 60)
+    doc.marks = [Mark(kind: .pen, points: [pt], weight: 18, ink: .red)]
+    let pb = NSPasteboard.withUniqueName()
+    defer { pb.releaseGlobally() }
+    let app = Controller(clipboard: pb)
+    app.openLongEditor(doc)
+    defer { app.endSession(restore: false) }
+    let file = tmp.appendingPathComponent("long.png")
+    try doc.savePNG(to: file)
+    app.copyPicture()
+    let data = try #require(pb.data(forType: .png))
+    for encoded in [data, try Data(contentsOf: file)] {
+      let png = try #require(CGImageSourceCreateWithData(encoded as CFData, nil))
+      let image = try #require(CGImageSourceCreateImageAtIndex(png, 0, nil))
+      #expect(image.dimensions == source.dimensions)
+      let sample = try #require(
+        image.cropping(to: CGRect(origin: pt, size: CGSize(width: 1, height: 1))))
+      #expect(try PixelSampler(sample).hex(.zero) == "#FF0000")
+    }
   }
   @Test @MainActor func testRememberLogoAndLongOutputs() throws {
     let id = "test.monical." + UUID().uuidString
@@ -726,9 +870,18 @@ private func alpha(_ im: CGImage, _ x: Int, _ y: Int) throws -> UInt8 {
     #expect(app.languageResults?.0.map(\.text) == ["BOUNDARY ORANGE"])
     let stack = try #require(app.inspector?.contentView as? NSStackView)
     let copy = try #require(
-      stack.arrangedSubviews.compactMap { $0 as? NSButton }.first { $0.title == "复制原文" })
+      stack.arrangedSubviews.compactMap { $0 as? NSStackView }.flatMap(\.arrangedSubviews)
+        .compactMap { $0 as? CopyTextButton }.first)
+    #expect(copy.title == "复制原文")
+    #expect(
+      !stack.arrangedSubviews.compactMap { $0 as? NSTextField }.contains { $0.stringValue == "原文" })
     copy.performClick(nil)
     #expect(clipboard.string(forType: .string) == "BOUNDARY ORANGE")
+    #expect(copy.title == "已复制")
+    #expect(copy.layer?.backgroundColor == ToolStrip.accent.cgColor)
+    func waitForFeedbackReset() { RunLoop.main.run(until: Date(timeIntervalSinceNow: 2.15)) }
+    waitForFeedbackReset()
+    #expect(copy.title == "复制原文")
     v.picture.marks.append(
       Mark(kind: .mosaic, points: [CGPoint(x: 10, y: 1782), CGPoint(x: 490, y: 1782)], weight: 30))
     app.changed()

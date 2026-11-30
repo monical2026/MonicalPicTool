@@ -477,14 +477,18 @@ final class ToolStrip: NSStackView {
     orientation = editing ? .vertical : .horizontal
     if editing {
       buttons.orientation = .horizontal
-      buttons.spacing = 3
+      buttons.alignment = .centerY
+      buttons.spacing = 9
+      buttons.distribution = .equalSpacing
+      alignment = .centerX
       addArrangedSubview(buttons)
+      buttons.widthAnchor.constraint(equalTo: widthAnchor, constant: -24).isActive = true
     }
     spacing = 3
-    edgeInsets = NSEdgeInsets(top: 4, left: 6, bottom: 4, right: 6)
+    edgeInsets = NSEdgeInsets(top: 7, left: 12, bottom: 7, right: 12)
     wantsLayer = true
     layer?.backgroundColor = NSColor(srgbRed: 0.14, green: 0.17, blue: 0.15, alpha: 1).cgColor
-    layer?.cornerRadius = 8
+    layer?.cornerRadius = 11
     appearance = NSAppearance(named: .darkAqua)
   }
   required init?(coder: NSCoder) { nil }
@@ -495,10 +499,15 @@ final class ToolStrip: NSStackView {
     }
     actions.append(t)
     let b = ToolbarButton(title: name, target: t, action: #selector(ActionTarget.invoke(_:)))
-    b.image = NSImage(systemSymbolName: symbol, accessibilityDescription: name)
+    if let glyph = ToolbarGlyph(rawValue: symbol) {
+      b.image = glyph.image(label: name)
+    } else {
+      let image = NSImage(systemSymbolName: symbol, accessibilityDescription: name)
+      b.image =
+        editing ? image?.withSymbolConfiguration(.init(pointSize: 20, weight: .medium)) : image
+    }
     b.imagePosition = editing ? .imageOnly : .imageAbove
     if editing {
-      b.image = b.image?.withSymbolConfiguration(.init(pointSize: 20, weight: .medium))
       b.imageScaling = .scaleProportionallyDown
       b.widthAnchor.constraint(equalToConstant: 38).isActive = true
       b.heightAnchor.constraint(equalToConstant: 36).isActive = true
@@ -510,18 +519,40 @@ final class ToolStrip: NSStackView {
     if name.contains("复制") {
       b.contentTintColor = NSColor(srgbRed: 0.76, green: 0.96, blue: 0.48, alpha: 1)
     }
+    if editing { b.style(selected: false) }
     (editing ? buttons : self).addArrangedSubview(b)
     items.append(b)
     labels.append(name)
   }
+  func separator() {
+    let divider = NSView()
+    divider.wantsLayer = true
+    divider.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.23).cgColor
+    divider.widthAnchor.constraint(equalToConstant: 1).isActive = true
+    divider.heightAnchor.constraint(equalToConstant: 23).isActive = true
+    buttons.addArrangedSubview(divider)
+  }
+  static let accent = NSColor(srgbRed: 0.75, green: 0.96, blue: 0.46, alpha: 1)
   func highlight(_ name: String) {
     for (i, b) in items.enumerated() {
       b.state = labels[i] == name ? .on : .off
-      if !labels[i].contains("复制") { b.contentTintColor = labels[i] == name ? .systemMint : nil }
+      if let button = b as? ToolbarButton { button.style(selected: labels[i] == name) }
     }
   }
 }
 
 private final class ToolbarButton: NSButton {
+  func style(selected: Bool) {
+    let primary = title == "编辑" || title.contains("复制")
+    isBordered = false
+    wantsLayer = true
+    layer?.cornerRadius = 7
+    layer?.backgroundColor =
+      (primary
+      ? ToolStrip.accent
+      : selected
+        ? ToolStrip.accent.withAlphaComponent(0.19) : NSColor.clear).cgColor
+    contentTintColor = primary ? .black : selected ? ToolStrip.accent : .white
+  }
   override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }

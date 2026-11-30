@@ -9,12 +9,17 @@ extension Controller {
       return
     }
     let token = generation
-    let rect = anchor()
+    guard let overlay, let selection = overlay.chosen, let window = overlay.window,
+      let screen = window.screen
+    else { return }
+    let rect = window.convertToScreen(overlay.convert(selection, to: nil))
+    let mask = ScrollMask(screen: screen.frame, selection: rect)
     do {
-      let rec = try ScrollRecorder(first: v.picture.base) { [weak self] state in
+      let rec = try ScrollRecorder(first: v.picture.base) { [weak self, weak mask] state, preview in
         DispatchQueue.main.async {
-          guard self?.generation == token else { return }
+          guard self?.generation == token, self?.recorder != nil else { return }
           self?.recordingLabel?.stringValue = state
+          if let preview { mask?.overview.preview = preview }
         }
       }
       recorder = rec
@@ -23,13 +28,29 @@ extension Controller {
       toolbar?.orderOut(nil)
       for win in overlays { win.orderOut(nil) }
       previousApp?.activate(options: [])
-      let bar = ToolStrip()
-      let label = NSTextField(labelWithString: "开始取帧…")
+      let border = NSPanel(
+        contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel],
+        backing: .buffered, defer: false)
+      border.isReleasedWhenClosed = false
+      border.isOpaque = false
+      border.backgroundColor = .clear
+      border.hasShadow = false
+      border.ignoresMouseEvents = true
+      border.hidesOnDeactivate = false
+      border.level = .statusBar
+      border.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+      border.contentView = mask
+      border.orderFrontRegardless()
+      overlays.append(border)
+      let bar = ToolStrip(editing: true)
+      let label = NSTextField(labelWithString: "可向上或向下滚动…")
       label.textColor = .white
       label.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
-      label.widthAnchor.constraint(greaterThanOrEqualToConstant: 175).isActive = true
-      bar.addArrangedSubview(label)
-      bar.add("复制", "doc.on.doc") { [weak self] in self?.finishScrolling() }
+      label.widthAnchor.constraint(greaterThanOrEqualToConstant: 255).isActive = true
+      bar.buttons.addArrangedSubview(label)
+      bar.separator()
+      bar.add("编辑", "square.and.pencil", tip: "结束滚动，编辑长图") { [weak self] in self?.finishScrolling()
+      }
       bar.add("取消", "xmark") { [weak self] in self?.endSession() }
       let hud = NSPanel(
         contentRect: CGRect(origin: .zero, size: bar.fittingSize),
@@ -53,7 +74,7 @@ extension Controller {
             false, onScreenWindowsOnly: false)
           guard generation == token, recorder === rec else { return }
           var currentFilter = filter
-          if let id = overlay?.window?.screen?.deviceDescription[
+          if let id = window.screen?.deviceDescription[
             NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
             let display = available.displays.first(where: { $0.displayID == id.uint32Value })
           {
@@ -84,27 +105,15 @@ extension Controller {
     Task {
       do {
         guard let img = try await rec.stop(keep: true), generation == token else { return }
-        let outline: Outline
-        switch old.outline {
-        case .rounded: outline = .rounded
-        case .rectangle: outline = .rectangle
-        case .free(let points):
-          // Extend the lower half of a free selection along the captured length.
-          let extra = CGFloat(img.height - old.base.height)
-          let mid = CGFloat(old.base.height) / 2
-          outline = .free(points.map { $0.y >= mid ? $0.offset(0, extra) : $0 })
-        }
-        let pic = Picture(img, outline: outline)
-        pic.marks = old.marks
-        pic.card = old.card
-        pic.logo = old.logo
+        let pic = img.picture(from: old)
         let source = previousApp
         endSession(restore: false)
         previousApp = source
         openLongEditor(pic)
       } catch {
         if generation == token {
-          endSession()
+          recorder = rec
+          recordingLabel?.stringValue = "已保留条带，点编辑重试"
           alert(error.localizedDescription)
         }
       }
@@ -118,46 +127,57 @@ extension Controller {
       contentRect: CGRect(origin: .zero, size: size),
       styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false
     )
-    w.title = "长图编辑器 · MonicalPicTool"
+    w.title = "长图编辑"
+    w.appearance = NSAppearance(named: .aqua)
+    let dimensions = NSTextField(labelWithString: "")
+    dimensions.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+    dimensions.textColor = .secondaryLabelColor
+    let accessory = NSTitlebarAccessoryViewController()
+    accessory.view = dimensions
+    accessory.layoutAttribute = .right
+    w.addTitlebarAccessoryViewController(accessory)
     w.isReleasedWhenClosed = false
     w.delegate = self
     w.minSize = CGSize(width: min(710, size.width), height: 350)
     let root = NSView(frame: CGRect(origin: .zero, size: size))
     let bar = buildStrip(long: true)
+    let matte = NSColor(srgbRed: 0.87, green: 0.89, blue: 0.86, alpha: 1)
+    root.wantsLayer = true
+    root.layer?.backgroundColor = matte.cgColor
     let scroll = NSScrollView()
+    scroll.contentView = CenteredClipView()
+    scroll.autohidesScrollers = true
     scroll.hasVerticalScroller = true
     scroll.hasHorizontalScroller = true
     scroll.allowsMagnification = true
     scroll.minMagnification = 0.04
     scroll.maxMagnification = 5
-    scroll.backgroundColor = .darkGray
+    scroll.backgroundColor = matte
     let v = Canvas(frame: CGRect(origin: .zero, size: pic.size), picture: pic, app: self)
     scroll.documentView = v
     let map = MiniMap(app: self)
-    let zoom = ToolStrip()
-    zoom.add("缩小", "minus") { [weak self] in self?.zoom(by: 0.8) }
-    zoom.add("放大", "plus") { [weak self] in self?.zoom(by: 1.25) }
-    zoom.add("适合宽度", "arrow.left.and.right") { [weak self] in self?.fitWidth() }
-    for sub in [scroll, map, zoom, bar] as [NSView] {
+    let rail = BottomToolRail(strip: bar)
+    for sub in [scroll, map, rail] as [NSView] {
       sub.translatesAutoresizingMaskIntoConstraints = false
       root.addSubview(sub)
     }
     NSLayoutConstraint.activate([
-      zoom.topAnchor.constraint(equalTo: root.topAnchor, constant: 4),
-      zoom.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -6),
-      scroll.topAnchor.constraint(equalTo: zoom.bottomAnchor, constant: 4),
-      scroll.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-      scroll.bottomAnchor.constraint(equalTo: bar.topAnchor, constant: -4),
-      map.leadingAnchor.constraint(equalTo: scroll.trailingAnchor, constant: 4),
-      map.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -4),
+      scroll.topAnchor.constraint(equalTo: root.topAnchor, constant: 14),
+      scroll.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 22),
+      scroll.bottomAnchor.constraint(equalTo: rail.topAnchor, constant: -9),
+      map.leadingAnchor.constraint(equalTo: scroll.trailingAnchor, constant: 18),
+      map.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -18),
       map.topAnchor.constraint(equalTo: scroll.topAnchor),
       map.bottomAnchor.constraint(equalTo: scroll.bottomAnchor),
-      map.widthAnchor.constraint(equalToConstant: 115),
-      bar.centerXAnchor.constraint(equalTo: root.centerXAnchor),
-      bar.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -4),
+      map.widthAnchor.constraint(equalToConstant: 108),
+      rail.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 12),
+      rail.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -12),
+      rail.heightAnchor.constraint(equalToConstant: bar.fittingSize.height),
+      rail.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -10),
     ])
     w.contentView = root
     editor = w
+    updateEditorDimensions(pic.size)
     scroller = scroll
     canvas = v
     strip = bar
@@ -179,12 +199,24 @@ extension Controller {
     scroller.magnification = min(
       scroller.maxMagnification, max(scroller.minMagnification, scroller.magnification * factor))
     minimap?.needsDisplay = true
-    editor?.title = "长图编辑器 · \(Int(scroller.magnification*100))%"
+    updateZoomReadout()
+  }
+  func updateEditorDimensions(_ size: CGSize) {
+    guard let label = editor?.titlebarAccessoryViewControllers.first?.view as? NSTextField else {
+      return
+    }
+    label.stringValue = "\(Int(size.width)) × \(Int(size.height)) px"
+    label.sizeToFit()
+    label.frame.size.width += 14
+  }
+  func updateZoomReadout() {
+    guard let scroller else { return }
+    zoomReadout?.stringValue = "\(Int((scroller.magnification * 100).rounded()))%"
   }
   func fitWidth() {
     guard let scroller, let v = canvas else { return }
     scroller.magnification = min(5, max(0.04, scroller.contentSize.width / v.frame.width))
-    editor?.title = "长图编辑器 · \(Int(scroller.magnification*100))%"
+    updateZoomReadout()
     minimap?.needsDisplay = true
   }
 }
@@ -209,12 +241,16 @@ final class MiniMap: NSView {
     }
     needsDisplay = true
   }
-  @objc func viewportChanged() { needsDisplay = true }
+  @objc func viewportChanged() {
+    needsDisplay = true
+    app?.updateZoomReadout()
+  }
   func imageRect() -> CGRect {
     guard let image else { return .zero }
-    let s = min(bounds.width / CGFloat(image.width), bounds.height / CGFloat(image.height))
+    let s = min(
+      (bounds.width - 12) / CGFloat(image.width), (bounds.height - 12) / CGFloat(image.height))
     let w = CGFloat(image.width) * s
-    return CGRect(x: (bounds.width - w) / 2, y: 0, width: w, height: CGFloat(image.height) * s)
+    return CGRect(x: (bounds.width - w) / 2, y: 6, width: w, height: CGFloat(image.height) * s)
   }
   override func draw(_ dirtyRect: NSRect) {
     guard let image, let c = NSGraphicsContext.current?.cgContext, let v = app?.canvas else {
@@ -222,9 +258,11 @@ final class MiniMap: NSView {
     }
     let r = imageRect()
     let scale = r.width / v.bounds.width
+    NSColor(white: 0.78, alpha: 1).setFill()
+    NSBezierPath(roundedRect: r.insetBy(dx: -5, dy: -5), xRadius: 6, yRadius: 6).fill()
     drawImage(image, in: r, context: c)
     let visible = v.visibleRect
-    c.setStrokeColor(NSColor.systemGreen.cgColor)
+    c.setStrokeColor(NSColor(srgbRed: 0.26, green: 0.51, blue: 0.34, alpha: 1).cgColor)
     c.setLineWidth(2)
     c.stroke(
       CGRect(
@@ -241,5 +279,36 @@ final class MiniMap: NSView {
     let y = (p.y - r.minY) / r.height * v.bounds.height
     v.scrollToVisible(
       CGRect(x: vis.minX, y: max(0, y - vis.height / 2), width: vis.width, height: vis.height))
+  }
+}
+
+private final class CenteredClipView: NSClipView {
+  override func constrainBoundsRect(_ proposedBounds: NSRect) -> NSRect {
+    var result = super.constrainBoundsRect(proposedBounds)
+    if let doc = documentView, doc.frame.width < result.width {
+      result.origin.x = (doc.frame.width - result.width) / 2
+    }
+    return result
+  }
+}
+
+// Keep a single row at every window size. A narrow window can scroll the rail horizontally.
+private final class BottomToolRail: NSScrollView {
+  let naturalSize: NSSize
+  init(strip: ToolStrip) {
+    naturalSize = strip.fittingSize
+    super.init(frame: .zero)
+    drawsBackground = false
+    hasHorizontalScroller = true
+    scrollerStyle = .overlay
+    autohidesScrollers = true
+    strip.translatesAutoresizingMaskIntoConstraints = true
+    documentView = strip
+  }
+  required init?(coder: NSCoder) { nil }
+  override func layout() {
+    super.layout()
+    let size = NSSize(width: max(contentSize.width, naturalSize.width), height: naturalSize.height)
+    if documentView?.frame.size != size { documentView?.setFrameSize(size) }
   }
 }

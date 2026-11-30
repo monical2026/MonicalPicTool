@@ -36,6 +36,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
   var inspector: NSPanel?
   var inspectorActions: [ActionTarget] = []
   var scroller: NSScrollView?
+  weak var zoomReadout: NSTextField?
   var minimap: MiniMap?
   var pins: [NSWindow] = []
   var recorder: ScrollRecorder?
@@ -306,15 +307,36 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let kind = t.markKind { self.showAnnotationPopover(for: kind) }
       }
     }
+    if long {
+      bar.add("缩小", "minus") { [weak self] in self?.zoom(by: 0.8) }
+      let percent = NSTextField(labelWithString: "100%")
+      percent.font = .monospacedDigitSystemFont(ofSize: 13, weight: .semibold)
+      percent.alignment = .center
+      percent.textColor = .white
+      percent.widthAnchor.constraint(equalToConstant: 41).isActive = true
+      bar.buttons.addArrangedSubview(percent)
+      zoomReadout = percent
+      bar.add("放大", "plus") { [weak self] in self?.zoom(by: 1.25) }
+      bar.add("适合宽度", "arrow.left.and.right") { [weak self] in self?.fitWidth() }
+      bar.separator()
+    }
     tool("形状", "square.on.circle", .box)
     tool("箭头", "arrow.up.right", .arrow)
-    tool("文字", "textformat", .text)
-    tool("画笔", "pencil.tip", .pen)
-    tool("马赛克", "checkerboard.rectangle", .mosaic)
+    tool("文字", ToolbarGlyph.insertText.rawValue, .text)
+    tool("画笔", "pencil.and.scribble", .pen)
+    tool("马赛克", ToolbarGlyph.mosaicTiles.rawValue, .mosaic)
+    if !long { bar.separator() }
     bar.add("提字", "text.viewfinder") { [weak self] in self?.languageMenu(translate: false) }
-    bar.add("翻译", "character.bubble") { [weak self] in self?.languageMenu(translate: true) }
-    bar.add("外观", "photo.on.rectangle") { [weak self] in self?.stylePanel() }
-    if !long { bar.add("滚动", "scroll") { [weak self] in self?.startScrolling() } }
+    bar.add("翻译", ToolbarGlyph.translateText.rawValue) { [weak self] in
+      self?.languageMenu(translate: true)
+    }
+    bar.add("外观", ToolbarGlyph.cardLayers.rawValue) { [weak self] in self?.stylePanel() }
+    if !long {
+      bar.add("滚动", ToolbarGlyph.scrollSelection.rawValue, tip: "上下滚动截图") { [weak self] in
+        self?.startScrolling()
+      }
+    }
+    bar.separator()
     bar.add("钉图", "pin") { [weak self] in self?.pin() }
     bar.add("保存", "square.and.arrow.down") { [weak self] in self?.save() }
     bar.add("取消", "xmark") { [weak self] in self?.endSession() }
