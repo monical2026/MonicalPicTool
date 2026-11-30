@@ -56,6 +56,7 @@ final class SelectionView: NSView {
     return CGPoint(x: min(bounds.maxX, max(0, p.x)), y: min(bounds.maxY, max(0, p.y)))
   }
   override func mouseMoved(with e: NSEvent) {
+    guard chosen == nil else { return }
     cursor = local(e)
     needsDisplay = true
   }
@@ -89,19 +90,23 @@ final class SelectionView: NSView {
       needsDisplay = true
       return
     }
-    let pixels = CGRect(x: r.minX * sx, y: r.minY * sy, width: r.width * sx, height: r.height * sy)
-      .integral.intersection(image.area)
+    let pixels = pixelRect(r)
     guard let cut = image.cropping(to: pixels) else { return }
-    let outline: Outline
-    switch mode {
-    case .rect: outline = .rectangle
-    case .round: outline = .rounded
-    case .free: outline = .free(points.map { pixel($0).offset(-pixels.minX, -pixels.minY) })
-    }
     start = nil
     chosen = r
     needsDisplay = true
-    app.didSelect(self, rect: r, picture: Picture(cut, outline: outline))
+    app.didSelect(self, rect: r, picture: Picture(cut, outline: outline(in: pixels)))
+  }
+  func pixelRect(_ r: CGRect) -> CGRect {
+    CGRect(x: r.minX * sx, y: r.minY * sy, width: r.width * sx, height: r.height * sy)
+      .integral.intersection(image.area)
+  }
+  func outline(in pixels: CGRect) -> Outline {
+    switch mode {
+    case .rect: return .rectangle
+    case .round: return .rounded
+    case .free: return .free(points.map { pixel($0).offset(-pixels.minX, -pixels.minY) })
+    }
   }
   override func keyDown(with e: NSEvent) {
     if e.keyCode == 53 {
@@ -139,7 +144,10 @@ final class SelectionView: NSView {
     guard let c = NSGraphicsContext.current?.cgContext else { return }
     drawImage(image, in: bounds, context: c)
     if let rect = chosen ?? currentRect() {
-      let path = mode == .free ? linePath(points, closed: true) : Outline.rectangle.path(in: rect)
+      let path =
+        mode == .free
+        ? linePath(points, closed: true)
+        : (mode == .round ? Outline.rounded : .rectangle).path(in: rect)
       c.saveGState()
       c.addRect(bounds)
       c.addPath(path)
@@ -150,15 +158,26 @@ final class SelectionView: NSView {
       guard chosen == nil else { return }
       c.addPath(path)
       c.setStrokeColor(NSColor.systemGreen.cgColor)
-      c.setLineWidth(1.5)
+      c.setLineWidth(2.5)
       c.strokePath()
+      SelectionBorder.drawSize(pixelRect(rect).size, near: rect, in: bounds)
       return
     }
     guard let cursor else { return }
     let pt = pixel(cursor)
     let (px, py) = sampler.coordinates(at: pt)
-    let width: CGFloat = 194
-    let height: CGFloat = 68
+    let readout: [NSAttributedString.Key: Any] = [
+      .font: NSFont.monospacedSystemFont(ofSize: 12, weight: .medium),
+      .foregroundColor: NSColor.white,
+    ]
+    let hint: [NSAttributedString.Key: Any] = [
+      .font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor(white: 0.72, alpha: 1),
+    ]
+    let coords = "X \(px)  Y \(py)" as NSString
+    let cell: CGFloat = 11
+    let lens = 7 * cell
+    let width = 10 + lens + 12 + max(94, ceil(coords.size(withAttributes: readout).width)) + 12
+    let height = lens + 20
     let x = cursor.x + 14 + width <= bounds.maxX ? cursor.x + 14 : max(0, cursor.x - width - 14)
     let y = cursor.y + 14 + height <= bounds.maxY ? cursor.y + 14 : max(0, cursor.y - height - 14)
     let box = CGRect(x: x, y: y, width: width, height: height)
@@ -168,23 +187,19 @@ final class SelectionView: NSView {
       for col in 0..<7 {
         c.setFillColor(sampler.color(pt.offset(CGFloat(col - 3), CGFloat(row - 3))).cgColor)
         c.fill(
-          CGRect(x: x + 10 + CGFloat(col * 7), y: y + 10 + CGFloat(row * 7), width: 7, height: 7))
+          CGRect(
+            x: x + 10 + CGFloat(col) * cell, y: y + 10 + CGFloat(row) * cell, width: cell,
+            height: cell))
       }
     }
     NSColor.white.setStroke()
-    NSBezierPath(rect: CGRect(x: x + 31, y: y + 31, width: 7, height: 7)).stroke()
-    let attrs: [NSAttributedString.Key: Any] = [
-      .font: NSFont.monospacedSystemFont(ofSize: 12, weight: .medium),
-      .foregroundColor: NSColor.white,
-    ]
-    let secondary: [NSAttributedString.Key: Any] = [
-      .font: NSFont.monospacedSystemFont(ofSize: 11, weight: .regular),
-      .foregroundColor: NSColor(white: 0.84, alpha: 1),
-    ]
-    ("X \(px)  Y \(py)" as NSString).draw(
-      at: CGPoint(x: x + 69, y: y + 8), withAttributes: secondary)
-    (sampler.hex(pt) as NSString).draw(at: CGPoint(x: x + 69, y: y + 26), withAttributes: attrs)
-    ("⌘C 复制色值" as NSString).draw(at: CGPoint(x: x + 69, y: y + 45), withAttributes: secondary)
+    NSBezierPath(
+      rect: CGRect(x: x + 10 + 3 * cell, y: y + 10 + 3 * cell, width: cell, height: cell)
+    ).stroke()
+    let textX = x + 10 + lens + 12
+    coords.draw(at: CGPoint(x: textX, y: y + 18), withAttributes: readout)
+    (sampler.hex(pt) as NSString).draw(at: CGPoint(x: textX, y: y + 39), withAttributes: readout)
+    ("⌘C 复制色值" as NSString).draw(at: CGPoint(x: textX, y: y + 62), withAttributes: hint)
   }
 }
 
@@ -192,8 +207,43 @@ final class SelectionView: NSView {
 final class Canvas: NSView {
   let picture: Picture
   unowned let app: Controller
-  var tool: EditTool = .select
+  var tool: EditTool = .select {
+    didSet { if tool != .mosaic { brushCenter = nil } }
+  }
+  private var brushTracking: NSTrackingArea?
+  private var brushCenter: CGPoint? {
+    didSet {
+      guard oldValue != brushCenter else { return }
+      for point in [oldValue, brushCenter].compactMap({ $0 }) {
+        setNeedsDisplay(brushBounds(at: point).insetBy(dx: -2, dy: -2))
+      }
+    }
+  }
+  var brushPreview: CGRect? {
+    guard tool == .mosaic, let p = brushCenter else { return nil }
+    return brushBounds(at: p)
+  }
+  private func brushBounds(at p: CGPoint) -> CGRect {
+    let diameter = defaultStyle(for: .mosaic).weight * zoom
+    return CGRect(x: p.x - diameter / 2, y: p.y - diameter / 2, width: diameter, height: diameter)
+  }
+  override func updateTrackingAreas() {
+    super.updateTrackingAreas()
+    if let brushTracking { removeTrackingArea(brushTracking) }
+    let area = NSTrackingArea(rect: .zero, options: [.inVisibleRect, .activeAlways, .mouseMoved,
+      .mouseEnteredAndExited, .enabledDuringMouseDrag], owner: self)
+    addTrackingArea(area)
+    brushTracking = area
+  }
+  private func trackBrush(_ e: NSEvent) {
+    guard tool == .mosaic else { return }
+    brushCenter = picture.base.area.contains(point(e)) ? convert(e.locationInWindow, from: nil) : nil
+  }
+  override func mouseMoved(with e: NSEvent) { trackBrush(e) }
+  override func mouseEntered(with e: NSEvent) { trackBrush(e) }
+  override func mouseExited(with e: NSEvent) { brushCenter = nil }
   var styles: [MarkKind: AnnotationStyle] = [
+    .box: AnnotationStyle(weight: 10, outline: .white, outlineWidth: 3),
     .arrow: AnnotationStyle(weight: 7),
     .pen: AnnotationStyle(weight: 12, color: .systemRed, outline: .white, outlineWidth: 5),
     .text: AnnotationStyle(
@@ -264,9 +314,20 @@ final class Canvas: NSView {
       c.stroke(region)
     }
     c.restoreGState()
+    if let rect = brushPreview {
+      c.saveGState()
+      c.setStrokeColor(NSColor.black.withAlphaComponent(0.85).cgColor)
+      c.setLineWidth(2.5)
+      c.strokeEllipse(in: rect)
+      c.setStrokeColor(NSColor.white.cgColor)
+      c.setLineWidth(1)
+      c.strokeEllipse(in: rect)
+      c.restoreGState()
+    }
   }
   override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
   override func mouseDown(with e: NSEvent) {
+    trackBrush(e)
     app.closeAnnotationPopover()
     finishTyping()
     window?.makeKeyAndOrderFront(nil)
@@ -342,6 +403,7 @@ final class Canvas: NSView {
     needsDisplay = true
   }
   override func mouseDragged(with e: NSEvent) {
+    trackBrush(e)
     guard let origin, let previous else { return }
     let p = point(e)
     if movingLogo {
@@ -467,18 +529,21 @@ final class ToolStrip: NSStackView {
   var labels: [String] = []
   let buttons = NSStackView()
   private let editing: Bool
+  let floatingSelection: Bool
+  private var buttonWidths: [NSLayoutConstraint] = []
   var beforeAction: (() -> Void)?
   func button(named name: String) -> NSButton? {
     items.first { $0.title == name }
   }
-  init(editing: Bool = false) {
+  init(editing: Bool = false, floatingSelection: Bool = false) {
+    self.floatingSelection = floatingSelection
     self.editing = editing
     super.init(frame: .zero)
     orientation = editing ? .vertical : .horizontal
     if editing {
       buttons.orientation = .horizontal
       buttons.alignment = .centerY
-      buttons.spacing = 9
+      buttons.spacing = floatingSelection ? 5 : 9
       buttons.distribution = .equalSpacing
       alignment = .centerX
       addArrangedSubview(buttons)
@@ -509,7 +574,9 @@ final class ToolStrip: NSStackView {
     b.imagePosition = editing ? .imageOnly : .imageAbove
     if editing {
       b.imageScaling = .scaleProportionallyDown
-      b.widthAnchor.constraint(equalToConstant: 38).isActive = true
+      let width = b.widthAnchor.constraint(equalToConstant: floatingSelection ? 34 : 38)
+      width.isActive = true
+      if floatingSelection { buttonWidths.append(width) }
       b.heightAnchor.constraint(equalToConstant: 36).isActive = true
     }
     b.bezelStyle = .accessoryBarAction
@@ -519,6 +586,7 @@ final class ToolStrip: NSStackView {
     if name.contains("复制") {
       b.contentTintColor = NSColor(srgbRed: 0.76, green: 0.96, blue: 0.48, alpha: 1)
     }
+    b.primary = !floatingSelection && (name == "编辑" || name.contains("复制"))
     if editing { b.style(selected: false) }
     (editing ? buttons : self).addArrangedSubview(b)
     items.append(b)
@@ -532,6 +600,17 @@ final class ToolStrip: NSStackView {
     divider.heightAnchor.constraint(equalToConstant: 23).isActive = true
     buttons.addArrangedSubview(divider)
   }
+  func selectionSize(available: CGFloat) -> NSSize {
+    let count = CGFloat(buttonWidths.count)
+    let dividers = CGFloat(buttons.arrangedSubviews.count) - count
+    let gaps = max(0, count + dividers - 1)
+    let inner = available - 24 - dividers
+    let spacing = min(5, max(0, (inner - count * 32) / max(1, gaps)))
+    let width = min(34, floor((inner - gaps * spacing) / max(1, count)))
+    buttons.spacing = spacing
+    for constraint in buttonWidths { constraint.constant = max(1, width) }
+    return NSSize(width: 24 + count * max(1, width) + gaps * spacing + dividers, height: 50)
+  }
   static let accent = NSColor(srgbRed: 0.75, green: 0.96, blue: 0.46, alpha: 1)
   func highlight(_ name: String) {
     for (i, b) in items.enumerated() {
@@ -542,8 +621,8 @@ final class ToolStrip: NSStackView {
 }
 
 private final class ToolbarButton: NSButton {
+  var primary = false
   func style(selected: Bool) {
-    let primary = title == "编辑" || title.contains("复制")
     isBordered = false
     wantsLayer = true
     layer?.cornerRadius = 7

@@ -282,12 +282,13 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let v = Canvas(frame: rect, picture: picture, app: self)
     canvas = v
     view.addSubview(v)
+    view.addSubview(SelectionBorder(selection: view))
     window.makeKeyAndOrderFront(nil)
     window.makeFirstResponder(v)
     setupFloatingTools()
   }
   func buildStrip(long: Bool) -> ToolStrip {
-    let bar = ToolStrip(editing: true)
+    let bar = ToolStrip(editing: true, floatingSelection: !long)
     bar.beforeAction = { [weak self] in
       self?.closeAnnotationPopover()
       self?.canvas?.finishTyping()
@@ -351,6 +352,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let s =
       overlay?.window?.screen?.visibleFrame ?? editor?.screen?.visibleFrame ?? NSScreen.main?
       .visibleFrame ?? rect
+    if let bar = panel.contentView as? ToolStrip, bar.floatingSelection {
+      panel.setContentSize(bar.selectionSize(available: s.width - 16))
+    }
     let size = panel.frame.size
     let x = min(max(s.minX, rect.midX - size.width / 2), max(s.minX, s.maxX - size.width))
     let below = rect.minY - size.height - 7

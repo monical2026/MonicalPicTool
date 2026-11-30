@@ -78,38 +78,82 @@ extension Controller {
     }
     let cardToggle = toggle("添加有色卡片背景", pic.card.enabled) { pic.card.enabled = $0 }
     let colors = NSPopUpButton()
-    colors.addItems(withTitles: ["鼠尾草绿", "暖沙色", "雾蓝色", "丁香紫", "自选颜色…"])
+    colors.setAccessibilityLabel("卡片背景")
+    colors.addItems(withTitles: ["鼠尾草绿", "暖沙色", "雾蓝色", "丁香紫"])
     let palette: [NSColor] = [
       .init(srgbRed: 0.77, green: 0.83, blue: 0.68, alpha: 1),
       .init(srgbRed: 0.84, green: 0.75, blue: 0.65, alpha: 1),
       .init(srgbRed: 0.74, green: 0.81, blue: 0.87, alpha: 1),
       .init(srgbRed: 0.83, green: 0.75, blue: 0.84, alpha: 1),
     ]
-    let well = NSColorWell()
-    well.color = pic.card.color
-    well.toolTip = "自选背景颜色"
-    bind(well) { [weak well] in
-      if let well {
-        pic.card.color = well.color
+    for gradient in CardGradient.allCases {
+      colors.addItem(withTitle: gradient.rawValue)
+      colors.lastItem?.image = NSImage(size: NSSize(width: 30, height: 14), flipped: true) { rect in
+        if let c = NSGraphicsContext.current?.cgContext { gradient.draw(in: rect, context: c) }
+        return true
+      }
+    }
+    colors.addItem(withTitle: "自选颜色…")
+    if let gradient = pic.card.gradient {
+      colors.selectItem(withTitle: gradient.rawValue)
+    } else {
+      colors.selectItem(at: palette.firstIndex(of: pic.card.color) ?? colors.numberOfItems - 1)
+    }
+    let swatch = NSView()
+    swatch.wantsLayer = true
+    swatch.layer?.cornerRadius = 4
+    swatch.widthAnchor.constraint(equalToConstant: 28).isActive = true
+    swatch.heightAnchor.constraint(equalToConstant: 18).isActive = true
+    s.addArrangedSubview(NSStackView(views: [colors, swatch]))
+    let adjustments = NSStackView()
+    adjustments.orientation = .vertical
+    adjustments.alignment = .leading
+    adjustments.spacing = 4
+    s.addArrangedSubview(adjustments)
+    func component(_ name: String) -> NSSlider {
+      let label = NSTextField(labelWithString: name)
+      label.widthAnchor.constraint(equalToConstant: 48).isActive = true
+      let slider = NSSlider(value: 0, minValue: 0, maxValue: 1, target: nil, action: nil)
+      slider.widthAnchor.constraint(equalToConstant: 166).isActive = true
+      slider.isContinuous = true
+      slider.setAccessibilityLabel(name)
+      adjustments.addArrangedSubview(NSStackView(views: [label, slider]))
+      return slider
+    }
+    let hue = component("色相")
+    let saturation = component("饱和度")
+    let brightness = component("亮度")
+    func syncControls() {
+      let color = pic.card.color.usingColorSpace(.sRGB) ?? palette[0]
+      hue.doubleValue = color.hueComponent
+      saturation.doubleValue = color.saturationComponent
+      brightness.doubleValue = color.brightnessComponent
+      swatch.layer?.backgroundColor = color.cgColor
+      swatch.isHidden = pic.card.gradient != nil
+      adjustments.isHidden = colors.indexOfSelectedItem != colors.numberOfItems - 1
+    }
+    syncControls()
+    for slider in [hue, saturation, brightness] {
+      bind(slider) {
+        let adjusted = NSColor(colorSpace: .sRGB, hue: hue.doubleValue, saturation: saturation.doubleValue,
+          brightness: brightness.doubleValue, alpha: 1)
+        pic.card.color = adjusted
+        swatch.layer?.backgroundColor = adjusted.cgColor
         pic.card.enabled = true
         cardToggle.state = .on
         self.appearanceChanged()
       }
     }
-    bind(colors) { [weak colors, weak well] in
-      guard let i = colors?.indexOfSelectedItem else { return }
-      if i < palette.count {
-        pic.card.color = palette[i]
-        pic.card.enabled = true
-        cardToggle.state = .on
-        well?.color = palette[i]
-        self.appearanceChanged()
-      } else {
-        NSColorPanel.shared.level = p.level
-        well?.activate(true)
-      }
+    bind(colors) {
+      let i = colors.indexOfSelectedItem
+      pic.card.gradient = colors.titleOfSelectedItem.flatMap(CardGradient.init(rawValue:))
+      if palette.indices.contains(i) { pic.card.color = palette[i] }
+      pic.card.enabled = true
+      cardToggle.state = .on
+      syncControls()
+      self.appearanceChanged()
+      self.showPanel(p, s)
     }
-    s.addArrangedSubview(NSStackView(views: [colors, well]))
     slider("四周留白（像素）", pic.card.margin, 0...120) { pic.card.margin = $0.rounded() }
     _ = toggle("柔和阴影", pic.card.shadow) { pic.card.shadow = $0 }
     addButton(s, pic.logo == nil ? "添加 Logo…" : "更换 Logo…") { self.pickLogo() }
@@ -207,6 +251,7 @@ extension Controller {
       } else if let r = sourceRect, let overlay {
         let pad = v.picture.pad / overlay.sx
         v.frame = r.insetBy(dx: -pad, dy: -pad)
+        overlay.subviews.compactMap { $0 as? SelectionBorder }.first?.needsDisplay = true
         if let toolbar { place(toolbar, near: anchor()) }
       }
       v.needsDisplay = true
@@ -320,9 +365,13 @@ extension Controller {
   }
   func showText(_ blocks: [Block], translations: [String], comparison: Bool = false) {
     let (p, s) = panel(translations.isEmpty ? "提取文字" : "文字翻译", width: 360)
-    p.appearance = NSAppearance(named: .darkAqua)
+    let extracting = translations.isEmpty
+    p.appearance = NSAppearance(named: extracting ? .aqua : .darkAqua)
     p.titlebarAppearsTransparent = true
-    p.backgroundColor = NSColor(srgbRed: 0.14, green: 0.16, blue: 0.16, alpha: 1)
+    p.backgroundColor =
+      extracting
+      ? NSColor(srgbRed: 0.97, green: 0.97, blue: 0.94, alpha: 1)
+      : NSColor(srgbRed: 0.14, green: 0.16, blue: 0.16, alpha: 1)
     s.wantsLayer = true
     s.layer?.backgroundColor = p.backgroundColor.cgColor
     s.edgeInsets = NSEdgeInsets(top: 12, left: 16, bottom: 14, right: 16)
@@ -336,8 +385,10 @@ extension Controller {
       sc.hasVerticalScroller = true
       let tv = NSTextView(frame: CGRect(x: 0, y: 0, width: 252, height: 85))
       tv.drawsBackground = false
-      tv.textColor = .white
-      tv.isEditable = false
+      tv.textColor = extracting ? NSColor(white: 0.13, alpha: 1) : .white
+      tv.isEditable = extracting
+      tv.isRichText = false
+      tv.allowsUndo = extracting
       tv.isSelectable = true
       tv.isVerticallyResizable = true
       tv.autoresizingMask = [.width]
@@ -348,7 +399,9 @@ extension Controller {
       sc.widthAnchor.constraint(equalToConstant: 328).isActive = true
       sc.heightAnchor.constraint(equalToConstant: 85).isActive = true
       s.addArrangedSubview(sc)
-      let copy = CopyTextButton(label: "复制" + title, text: value, clipboard: clipboard)
+      let copy = CopyTextButton(
+        label: translations.isEmpty ? "复制" : "复制" + title, textView: tv, clipboard: clipboard,
+        light: extracting)
       let row = NSStackView(views: [NSView(), copy])
       s.addArrangedSubview(row)
       row.widthAnchor.constraint(equalTo: sc.widthAnchor).isActive = true
@@ -373,41 +426,71 @@ extension Controller {
 @MainActor
 final class CopyTextButton: NSButton {
   private let label: String
-  private let value: String
+  private weak var textView: NSTextView?
   private let clipboard: NSPasteboard
+  private let light: Bool
   private var reset: Timer?
+  let symbolView = NSImageView()
+  let captionView = NSTextField(labelWithString: "")
 
-  init(label: String, text: String, clipboard: NSPasteboard) {
+  override var intrinsicContentSize: NSSize {
+    let font = captionView.font ?? .systemFont(ofSize: 13, weight: .semibold)
+    let textWidth =
+      [label, "已复制", "复制失败"].map {
+        ceil(($0 as NSString).size(withAttributes: [.font: font]).width)
+      }.max() ?? 0
+    return NSSize(
+      width: 12 + 14 + 9 + textWidth + 12, height: ceil(font.ascender - font.descender) + 11)
+  }
+  override func hitTest(_ point: NSPoint) -> NSView? {
+    super.hitTest(point) == nil ? nil : self
+  }
+
+  init(label: String, textView: NSTextView, clipboard: NSPasteboard, light: Bool) {
+    self.light = light
     self.label = label
-    self.value = text
+    self.textView = textView
     self.clipboard = clipboard
     super.init(frame: .zero)
     target = self
     action = #selector(copyText)
     isBordered = false
-    imagePosition = .imageLeading
+    title = ""
     wantsLayer = true
     layer?.cornerRadius = 7
-    widthAnchor.constraint(equalToConstant: 104).isActive = true
-    heightAnchor.constraint(equalToConstant: 32).isActive = true
+    captionView.font = .systemFont(ofSize: 12, weight: .semibold)
+    symbolView.imageScaling = .scaleProportionallyUpOrDown
+    let content = NSStackView(views: [symbolView, captionView])
+    content.alignment = .centerY
+    content.spacing = 9
+    content.translatesAutoresizingMaskIntoConstraints = false
+    addSubview(content)
+    NSLayoutConstraint.activate([
+      symbolView.widthAnchor.constraint(equalToConstant: 14),
+      symbolView.heightAnchor.constraint(equalToConstant: 14),
+      content.centerXAnchor.constraint(equalTo: centerXAnchor),
+      content.centerYAnchor.constraint(equalTo: centerYAnchor),
+      content.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 12),
+      content.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -12),
+    ])
+    setContentHuggingPriority(.required, for: .horizontal)
+    setContentCompressionResistancePriority(.required, for: .horizontal)
     update(label, symbol: "doc.on.doc", success: false)
   }
 
   required init?(coder: NSCoder) { nil }
   private func update(_ caption: String, symbol: String, success: Bool) {
-    title = caption
-    let ink = success ? NSColor.black : .white
-    attributedTitle = NSAttributedString(
-      string: caption,
-      attributes: [
-        .foregroundColor: ink, .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
-      ])
-    image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
-    contentTintColor = ink
-    layer?.backgroundColor = (success ? ToolStrip.accent : NSColor(white: 0.23, alpha: 1)).cgColor
+    captionView.stringValue = caption
+    let ink = success || light ? NSColor(white: 0.12, alpha: 1) : .white
+    captionView.textColor = ink
+    symbolView.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+    symbolView.contentTintColor = ink
+    layer?.backgroundColor =
+      (success ? ToolStrip.accent : NSColor(white: light ? 0.88 : 0.23, alpha: 1)).cgColor
     setAccessibilityLabel(caption)
   }
   @objc private func copyText() {
+    guard let value = textView?.string else { return }
     reset?.invalidate()
     clipboard.clearContents()
     let ok = clipboard.setString(value, forType: .string)

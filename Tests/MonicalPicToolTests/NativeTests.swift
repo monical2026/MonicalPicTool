@@ -103,7 +103,7 @@ private func alpha(_ im: CGImage, _ x: Int, _ y: Int) throws -> UInt8 {
     app.zoom(by: 0.8)
     #expect(old != app.zoomReadout?.stringValue)
     let floating = app.buildStrip(long: false)
-    #expect(floating.buttons.spacing >= 8)
+    #expect(floating.buttons.spacing <= 5)
   }
 
   @Test func testColorsAndCoordinates() throws {
@@ -143,6 +143,17 @@ private func alpha(_ im: CGImage, _ x: Int, _ y: Int) throws -> UInt8 {
     let dot = try PixelSampler(doc.render())
     #expect(dot.hex(CGPoint(x: 30, y: 40)) == "#FF0000")
     #expect(dot.hex(CGPoint(x: 30, y: 49)) == "#FFFFFF")
+    let box = Mark(kind: .box, points: [CGPoint(x: 25, y: 25), CGPoint(x: 135, y: 65)],
+      weight: 10, ink: .red, outlineColor: .white, outlineWidth: 4)
+    doc.marks = [box]
+    let shape = try PixelSampler(doc.render())
+    for x in 34...125 {
+      for y in [18, 31] { #expect(shape.hex(CGPoint(x: x, y: y)) == "#FFFFFF") }
+      #expect(shape.hex(CGPoint(x: x, y: 21)) == "#FF0000")
+      #expect(shape.hex(CGPoint(x: x, y: 28)) == "#FF0000")
+    }
+    #expect(shape.hex(CGPoint(x: 19, y: 21)) == "#FFFFFF")
+    #expect(box.hit(CGPoint(x: 18, y: 40), tolerance: 0))
     var text = Mark(
       kind: .text, points: [.zero, CGPoint(x: 150, y: 85)], text: "重点",
       fontSize: 36, ink: .blue, fontWeight: .bold)
@@ -426,6 +437,59 @@ private func alpha(_ im: CGImage, _ x: Int, _ y: Int) throws -> UInt8 {
     round.mouseUp(with: mouse(.leftMouseUp, round, 80, 70))
     #expect(try alpha(app.canvas!.picture.render(), 0, 0) == 0)
   }
+  @Test @MainActor func testResizeSelectionAtRetinaScale() throws {
+    _ = nativeTestApplication
+    let pb = NSPasteboard.withUniqueName()
+    defer { pb.releaseGlobally() }
+    let app = Controller(clipboard: pb)
+    let source = try sheet(720, 480)
+    let frame = CGRect(x: 0, y: 0, width: 360, height: 240)
+    let window = KeyPanel(
+      contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    app.overlays = [window]
+    defer { app.endSession(restore: false) }
+    let view = try SelectionView(frame: frame, image: source, app: app)
+    window.contentView = view
+    func mouse(_ type: NSEvent.EventType, _ x: CGFloat, _ y: CGFloat) throws -> NSEvent {
+      try #require(
+        NSEvent.mouseEvent(
+          with: type, location: view.convert(CGPoint(x: x, y: y), to: nil),
+          modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
+          context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+    }
+    view.mouseDown(with: try mouse(.leftMouseDown, 35, 45))
+    view.mouseUp(with: try mouse(.leftMouseUp, 235, 145))
+    let border = try #require(view.subviews.compactMap { $0 as? SelectionBorder }.first)
+    let canvas = try #require(app.canvas)
+    let mark = Mark(kind: .mosaic, points: [CGPoint(x: 85, y: 45)], weight: 24)
+    canvas.picture.marks = [mark]
+    _ = try canvas.picture.render()
+    func dragBorder(_ x: CGFloat, _ y: CGFloat, _ xx: CGFloat, _ yy: CGFloat) throws {
+      let point = view.convert(CGPoint(x: x, y: y), to: view.superview)
+      #expect(view.hitTest(point) === border)
+      border.mouseDown(with: try mouse(.leftMouseDown, x, y))
+      border.mouseDragged(with: try mouse(.leftMouseDragged, xx, yy))
+      border.mouseUp(with: try mouse(.leftMouseUp, xx, yy))
+    }
+    try dragBorder(35, 45, 10, 20)
+    try dragBorder(235, 82, 210, 82)
+    let rect = CGRect(x: 10, y: 20, width: 200, height: 125)
+    #expect(view.chosen == rect && app.sourceRect == rect && canvas.frame == rect)
+    #expect(view.hitTest(view.convert(CGPoint(x: 100, y: 90), to: view.superview)) === canvas)
+    let base = try #require(source.cropping(to: view.pixelRect(rect)))
+    let expected = Picture(base)
+    var shifted = mark
+    shifted.points = [CGPoint(x: 135, y: 95)]
+    expected.marks = [shifted]
+    #expect(canvas.picture.marks.first?.points == shifted.points)
+    app.copyPicture()
+    let data = try #require(pb.data(forType: .png))
+    let src = try #require(CGImageSourceCreateWithData(data as CFData, nil))
+    let exported = try #require(CGImageSourceCreateImageAtIndex(src, 0, nil))
+    #expect(try pixels(exported) == pixels(expected.render()))
+  }
+
   @Test @MainActor func testAnnotationToolbarAndInlineTyping() throws {
     _ = nativeTestApplication
     let pb = NSPasteboard.withUniqueName()
@@ -515,9 +579,13 @@ private func alpha(_ im: CGImage, _ x: Int, _ y: Int) throws -> UInt8 {
     }
     #expect(try canvasPixels() == pixels(doc.render()))
     try tool("马赛克")
+    canvas.mouseMoved(with: try mouse(.mouseMoved, CGPoint(x: 130, y: 240)))
     try choose("笔刷大小", "48 px")
+    #expect(canvas.brushPreview?.width == 48 * canvas.zoom)
+    #expect(try canvasPixels() != pixels(doc.render()))
     try choose("色块大小", "24 px")
     try drag(130, 240, 195, 285)
+    canvas.mouseExited(with: try mouse(.mouseMoved, CGPoint(x: 130, y: 240)))
     #expect(doc.marks.last?.weight == 48 && doc.marks.last?.mosaicBlockSize == 24)
     #expect(try canvasPixels() == pixels(doc.render()))
 
@@ -583,7 +651,7 @@ private func alpha(_ im: CGImage, _ x: Int, _ y: Int) throws -> UInt8 {
     let v = try #require(app.canvas)
     func click(_ title: String) throws {
       let button = try #require(
-        bar.buttons.arrangedSubviews.compactMap { $0 as? NSButton }.first { $0.title == title })
+        bar.button(named: title))
       #expect(button.sendAction(button.action, to: button.target))
     }
     try click("箭头")
@@ -601,8 +669,14 @@ private func alpha(_ im: CGImage, _ x: Int, _ y: Int) throws -> UInt8 {
     #expect(
       bar.buttons.arrangedSubviews.compactMap { $0 as? NSButton }.allSatisfy {
         $0.imagePosition == .imageOnly && $0.image != nil && $0.toolTip != nil
-          && $0.frame.width >= 36
+          && $0.frame.width >= 34
       })
+    let firstSheet = try #require(controls.superview?.layer?.backgroundColor)
+    #expect(firstSheet.alpha == 1 && (firstSheet.components?.first ?? 1) < 0.18)
+    let arrow = Mark(kind: .arrow, points: [CGPoint(x: 20, y: 20), CGPoint(x: 120, y: 100)])
+    v.picture.marks.append(arrow)
+    app.showAnnotationPopover(for: .arrow, markID: arrow.id)
+    #expect(app.annotationPopover?.contentViewController?.view.layer?.backgroundColor == firstSheet)
     try click("文字")
     let p = CGPoint(x: 80, y: 70)
     func mouse(_ type: NSEvent.EventType) throws -> NSEvent {
@@ -624,6 +698,76 @@ private func alpha(_ im: CGImage, _ x: Int, _ y: Int) throws -> UInt8 {
     let result = try #require(CGImageSourceCreateImageAtIndex(src, 0, nil))
     #expect(try pixels(result) == pixels(v.picture.render()))
     #expect(try pixels(result) != pixels(base))
+  }
+
+  @Test @MainActor func testSingleRowToolbarAndCardColorControls() throws {
+    _ = nativeTestApplication
+    let pb = NSPasteboard.withUniqueName()
+    defer { pb.releaseGlobally() }
+    let app = Controller(clipboard: pb)
+    defer { app.endSession(restore: false) }
+    let bar = app.buildStrip(long: false)
+    let host = KeyPanel(
+      contentRect: .zero, styleMask: .borderless, backing: .buffered, defer: false)
+    host.isReleasedWhenClosed = false
+    host.contentView = bar
+    defer { host.close() }
+    for available: CGFloat in [870, 490, 330, 870] {
+      let size = bar.selectionSize(available: available)
+      host.setContentSize(size)
+      bar.layoutSubtreeIfNeeded()
+      #expect(bar.arrangedSubviews.count == 1 && size.width <= min(550, available))
+      let buttons = bar.labels.compactMap { bar.button(named: $0) }
+      #expect(buttons.count == 13)
+      for b in buttons {
+        let frame = b.convert(b.bounds, to: bar)
+        let aligned = bar.convert(b.alignmentRect(forFrame: b.frame), from: b.superview)
+        #expect(
+          b.window === host && bar.bounds.insetBy(dx: -1, dy: -1).contains(frame)
+            && frame.width >= 20 && abs(aligned.midY - size.height / 2) <= 1)
+      }
+    }
+    let done = try #require(bar.button(named: "复制"))
+    let cancel = try #require(bar.button(named: "取消"))
+    #expect(done.contentTintColor == cancel.contentTintColor)
+    #expect(done.layer?.backgroundColor == cancel.layer?.backgroundColor)
+    let pic = Picture(try sheet(200, 130))
+    app.openLongEditor(pic)
+    app.stylePanel()
+    let stack = try #require(app.inspector?.contentView as? NSStackView)
+    let menu = try #require(
+      stack.arrangedSubviews.compactMap { $0 as? NSStackView }.flatMap(\.arrangedSubviews)
+        .compactMap { $0 as? NSPopUpButton }.first { $0.accessibilityLabel() == "卡片背景" })
+    for gradient in CardGradient.allCases {
+      menu.selectItem(withTitle: gradient.rawValue)
+      #expect(menu.sendAction(menu.action, to: menu.target))
+      #expect(pic.card.enabled && pic.card.gradient == gradient)
+      let sample = try PixelSampler(pic.render())
+      #expect(
+        sample.hex(.zero) != sample.hex(CGPoint(x: pic.size.width - 2, y: pic.size.height - 2)))
+    }
+    menu.selectItem(at: 0)
+    #expect(menu.sendAction(menu.action, to: menu.target))
+    #expect(pic.card.gradient == nil)
+    let original = try PixelSampler(pic.render()).hex(.zero)
+    menu.selectItem(withTitle: "自选颜色…")
+    #expect(menu.sendAction(menu.action, to: menu.target))
+    let controls = stack.arrangedSubviews.compactMap { $0 as? NSStackView }
+      .flatMap(\.arrangedSubviews).compactMap { $0 as? NSStackView }.flatMap(\.arrangedSubviews)
+      .compactMap { $0 as? NSSlider }
+    let brightness = try #require(controls.first { $0.accessibilityLabel() == "亮度" })
+    #expect(!brightness.isHiddenOrHasHiddenAncestor)
+    #expect(try PixelSampler(pic.render()).hex(.zero) == original)
+    brightness.doubleValue = 0.25
+    #expect(brightness.sendAction(brightness.action, to: brightness.target))
+    #expect(try PixelSampler(pic.render()).hex(.zero) != original)
+    menu.selectItem(withTitle: CardGradient.prism.rawValue)
+    #expect(menu.sendAction(menu.action, to: menu.target))
+    let rendered = try pic.render()
+    app.copyPicture()
+    let data = try #require(pb.data(forType: .png))
+    let source = try #require(CGImageSourceCreateWithData(data as CFData, nil))
+    #expect(try pixels(CGImageSourceCreateImageAtIndex(source, 0, nil)!) == pixels(rendered))
   }
 
   @Test @MainActor func testSaveRetryAndProtectedTranslation() throws {
@@ -872,16 +1016,32 @@ private func alpha(_ im: CGImage, _ x: Int, _ y: Int) throws -> UInt8 {
     let copy = try #require(
       stack.arrangedSubviews.compactMap { $0 as? NSStackView }.flatMap(\.arrangedSubviews)
         .compactMap { $0 as? CopyTextButton }.first)
-    #expect(copy.title == "复制原文")
+    #expect(copy.captionView.stringValue == "复制")
+    #expect(copy.bounds.width < 103 && copy.bounds.height < 32)
+    #expect(app.inspector?.appearance?.name == .aqua)
     #expect(
       !stack.arrangedSubviews.compactMap { $0 as? NSTextField }.contains { $0.stringValue == "原文" })
+    func checkInsets() {
+      stack.layoutSubtreeIfNeeded()
+      let icon = copy.symbolView.convert(copy.symbolView.bounds, to: copy)
+      let label = copy.captionView.convert(copy.captionView.bounds, to: copy)
+      #expect(icon.minX >= 12 && copy.bounds.maxX - label.maxX >= 12)
+      #expect(label.minX - icon.maxX >= 7)
+      #expect(abs(icon.midY - label.midY) <= 1)
+    }
+    let editor = try #require(stack.arrangedSubviews.compactMap { $0 as? NSScrollView }
+      .compactMap { $0.documentView as? NSTextView }.first)
+    #expect(editor.isEditable)
+    editor.insertText("校正后的正文", replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
+    checkInsets()
     copy.performClick(nil)
-    #expect(clipboard.string(forType: .string) == "BOUNDARY ORANGE")
-    #expect(copy.title == "已复制")
+    checkInsets()
+    #expect(clipboard.string(forType: .string) == "校正后的正文")
+    #expect(copy.captionView.stringValue == "已复制")
     #expect(copy.layer?.backgroundColor == ToolStrip.accent.cgColor)
     func waitForFeedbackReset() { RunLoop.main.run(until: Date(timeIntervalSinceNow: 2.15)) }
     waitForFeedbackReset()
-    #expect(copy.title == "复制原文")
+    #expect(copy.captionView.stringValue == "复制")
     v.picture.marks.append(
       Mark(kind: .mosaic, points: [CGPoint(x: 10, y: 1782), CGPoint(x: 490, y: 1782)], weight: 30))
     app.changed()

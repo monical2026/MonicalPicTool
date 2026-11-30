@@ -213,7 +213,7 @@ struct Mark {
       let path = kind == .box ? shape.path(in: bounds) : arrowPath
       return (kind == .arrow && path.contains(p))
         || path.copy(
-          strokingWithWidth: weight + 2 * tolerance, lineCap: .round, lineJoin: .round,
+          strokingWithWidth: weight + 2 * (tolerance + (kind == .box && outlineColor != nil ? outlineWidth : 0)), lineCap: .round, lineJoin: .round,
           miterLimit: 2
         ).contains(p)
     case .pen:
@@ -233,7 +233,36 @@ struct Mark {
     }
   }
 }
+enum CardGradient: String, CaseIterable {
+  case tide = "海雾 · 双色渐变"
+  case sunset = "晚霞 · 三色渐变"
+  case prism = "柔彩 · 五色渐变"
+
+  func draw(in rect: CGRect, context c: CGContext) {
+    let stops: [Int]
+    switch self {
+    case .tide: stops = [0xD1CBEA, 0x94D2CA]
+    case .sunset: stops = [0xFFD6A5, 0xF1A7BA, 0xABA9DB]
+    case .prism: stops = [0xEEABB9, 0xF4CF96, 0xD3DE9F, 0x91CFCA, 0xA8ADDF]
+    }
+    let colors = stops.map { rgb in
+      NSColor(
+        srgbRed: CGFloat(rgb >> 16) / 255, green: CGFloat((rgb >> 8) & 255) / 255,
+        blue: CGFloat(rgb & 255) / 255, alpha: 1
+      ).cgColor
+    }
+    guard let gradient = CGGradient(colorsSpace: srgb, colors: colors as CFArray, locations: nil)
+    else { return }
+    c.saveGState()
+    c.clip(to: rect)
+    c.translateBy(x: rect.minX, y: rect.minY)
+    c.scaleBy(x: rect.width, y: rect.height)
+    c.drawLinearGradient(gradient, start: .zero, end: CGPoint(x: 1, y: 1), options: [])
+    c.restoreGState()
+  }
+}
 struct CardStyle {
+  var gradient: CardGradient?
   var enabled = false
   var margin: CGFloat = 36
   var color = NSColor(srgbRed: 0.77, green: 0.83, blue: 0.68, alpha: 1)
@@ -264,7 +293,7 @@ struct Watermark {
   }
 }
 final class Picture {
-  let base: CGImage
+  private(set) var base: CGImage
   var outline: Outline
   var marks: [Mark] = []
   var card = CardStyle()
@@ -274,6 +303,15 @@ final class Picture {
   init(_ base: CGImage, outline: Outline = .rectangle) {
     self.base = base
     self.outline = outline
+  }
+  func recrop(_ image: CGImage, outline: Outline, dx: CGFloat, dy: CGFloat) {
+    base = image
+    self.outline = outline
+    mosaics.removeAll()
+    for i in marks.indices {
+      marks[i].points = marks[i].points.map { $0.offset(dx, dy) }
+      marks[i].replacedRect = marks[i].replacedRect?.offsetBy(dx: dx, dy: dy)
+    }
   }
   var pad: CGFloat { card.enabled ? card.margin : 0 }
   var size: CGSize {
@@ -287,8 +325,13 @@ final class Picture {
   func draw(in c: CGContext, omittingText id: UUID? = nil) {
     let mask = outline.path(in: base.area)
     if card.enabled {
-      c.setFillColor(card.color.cgColor)
-      c.fill(CGRect(origin: .zero, size: size))
+      let paper = CGRect(origin: .zero, size: size)
+      if let gradient = card.gradient {
+        gradient.draw(in: paper, context: c)
+      } else {
+        c.setFillColor(card.color.cgColor)
+        c.fill(paper)
+      }
     }
     c.saveGState()
     c.translateBy(x: pad, y: pad)
@@ -335,8 +378,8 @@ final class Picture {
     c.setLineCap(.round)
     c.setLineJoin(.round)
     switch m.kind {
-    case .pen:
-      let centerline = m.penCenterline
+    case .pen, .box:
+      let centerline = m.kind == .box ? m.shape.path(in: m.bounds) : m.penCenterline
       func stroke(_ color: NSColor, width: CGFloat) {
         if m.points.count == 1 {
           let point = m.points[0]
@@ -352,16 +395,8 @@ final class Picture {
       }
       if let outline = m.outlineColor { stroke(outline, width: m.weight + 2 * m.outlineWidth) }
       stroke(m.ink, width: m.weight)
-    case .box, .arrow:
-      let path: CGPath
-      switch m.kind {
-      case .box:
-        path = m.shape.path(in: m.bounds).copy(
-          strokingWithWidth: m.weight,
-          lineCap: .round, lineJoin: .round, miterLimit: 2)
-      default: path = m.arrowPath
-      }
-      c.addPath(path)
+    case .arrow:
+      c.addPath(m.arrowPath)
       c.setFillColor(m.ink.cgColor)
       if let outline = m.outlineColor {
         c.setLineWidth(max(1, m.weight * 0.26))

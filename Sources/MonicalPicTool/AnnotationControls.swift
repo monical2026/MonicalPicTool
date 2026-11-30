@@ -36,6 +36,15 @@ extension Controller {
     stack.alignment = .leading
     stack.spacing = 10
     weak var borderWidthControl: NSPopUpButton?
+    weak var brushSample: NSImageView?
+    func brushImage(_ width: CGFloat) -> NSImage {
+      NSImage(size: CGSize(width: 100, height: 50), flipped: false) { r in
+        let d = min(r.height - 2, width / 2)
+        NSColor.white.setFill()
+        NSBezierPath(ovalIn: CGRect(x: r.midX - d/2, y: r.midY - d/2, width: d, height: d)).fill()
+        return true
+      }
+    }
     let heading = NSTextField(labelWithString: markID == nil ? name : "修改" + name)
     heading.font = .systemFont(ofSize: 12, weight: .semibold)
     stack.addArrangedSubview(heading)
@@ -59,6 +68,8 @@ extension Controller {
         v.needsDisplay = true
       } else {
         v.styles[kind] = style
+        if kind == .mosaic { brushSample?.image = brushImage(style.weight) }
+        v.needsDisplay = true
       }
     }
     @discardableResult
@@ -135,6 +146,10 @@ extension Controller {
         change { $0.mosaicBlockSize = blocks[i] }
       }
       number("笔刷大小", [8, 16, 24, 32, 48, 64, 96], \.weight, unit: " px")
+      let sample = NSImageView(image: brushImage(style.weight))
+      sample.setAccessibilityLabel("笔刷大小预览")
+      stack.addArrangedSubview(sample)
+      brushSample = sample
     default: break
     }
     if kind == .box || kind == .arrow || kind == .pen {
@@ -145,7 +160,7 @@ extension Controller {
       if kind != .pen { color(kind == .arrow ? "内部" : kind == .box ? "线色" : "颜色") }
       color("描边", outline: true)
     }
-    if kind == .pen || kind == .text {
+    if kind == .box || kind == .pen || kind == .text {
       borderWidthControl = number("边宽", [1, 2, 3, 4, 5, 6, 8, 12], \.outlineWidth, unit: " px")
       borderWidthControl?.isEnabled = style.outline != nil
     }
@@ -163,6 +178,10 @@ extension Controller {
         x: 0, y: 0, width: size.width + 2 * padding,
         height: size.height + 2 * padding))
     stack.translatesAutoresizingMaskIntoConstraints = false
+    container.appearance = NSAppearance(named: .darkAqua)
+    container.wantsLayer = true
+    container.layer?.backgroundColor =
+      NSColor(srgbRed: 0.135, green: 0.15, blue: 0.15, alpha: 1).cgColor
     container.addSubview(stack)
     NSLayoutConstraint.activate([
       stack.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: padding),
